@@ -172,6 +172,24 @@ function renderSectionBody(section) {
   return introHtml + renderBlock({ kind, items: section.items, ...section }, section.id, 0);
 }
 
+/** 去掉模型自己加的序号，避免和「1、」叠成「1、1.」 */
+function stripLeadingNumber(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^\d+\s*[、.．)）]\s*/, '');
+}
+
+/** 待办写成一句人话，而不是表格行 */
+function formatTodoPoint(todo) {
+  if (typeof todo === 'string') return todo;
+  const task = String(todo?.task || '').trim();
+  const owner = String(todo?.owner || '').trim();
+  const due = String(todo?.due || '').trim();
+  const tail = [owner && owner !== '—' ? owner : '', due && due !== '—' ? due : ''].filter(Boolean).join('，');
+  if (!task) return tail;
+  return tail ? `${task}（${tail}）` : task;
+}
+
 function sectionHeaderLabel(section, idx) {
   if (section.header) return section.header;
   const num = section.num || idx + 1;
@@ -210,35 +228,17 @@ function buildScenarioHtml(data, meta) {
     })
     .join('\n');
 
-  const summaryBlocks = meetingMinutes.summaryBlocks || [];
-  let summaryHtml = '';
-  if (summaryBlocks.length) {
-    summaryHtml = summaryBlocks
-      .map(
-        (b) => `<div class="summary-block">
-          ${b.title ? `<h4>${escapeHtml(b.title)}</h4>` : ''}
-          ${(b.paragraphs || []).map((p) => `<p>${escapeHtml(p)}</p>`).join('')}
-        </div>`,
-      )
-      .join('');
-  } else if (meetingMinutes.summary) {
-    summaryHtml = String(meetingMinutes.summary)
-      .split(/\n+/)
-      .filter(Boolean)
-      .map((p) => `<p>${escapeHtml(p)}</p>`)
-      .join('');
-  }
+  const points = meetingMinutes.points || [];
+  const summaryHtml = points.length
+    ? `<div class="minutes-text">${points.map((p, i) => `<p>${escapeHtml(`${i + 1}、${stripLeadingNumber(p)}`)}</p>`).join('')}</div>`
+    : '<p class="note">暂无。</p>';
 
   const todos = meetingMinutes.todos || [];
-  const todosHtml =
-    todos.length > 0
-      ? `<table><thead><tr><th>待办</th><th>负责人</th><th>期限</th></tr></thead><tbody>${todos
-          .map(
-            (t) =>
-              `<tr><td>${escapeHtml(t.task || '')}</td><td>${escapeHtml(t.owner || '—')}</td><td>${escapeHtml(t.due || '—')}</td></tr>`,
-          )
-          .join('')}</tbody></table>`
-      : '<p class="note">本次会议未明确待办。</p>';
+  const todosHtml = todos.length
+    ? `<div class="minutes-text">${todos
+        .map((t, i) => `<p>${escapeHtml(`${i + 1}、${stripLeadingNumber(formatTodoPoint(t))}`)}</p>`)
+        .join('')}</div>`
+    : '<p class="note">这次会没有明确的待办。</p>';
 
   const readLabel = readMinutes ? ` · 约 ${readMinutes} 分钟阅读` : '';
   const subLine = subtitle || meta.meetingDate || '';
@@ -270,8 +270,9 @@ function buildScenarioHtml(data, meta) {
     <section id="minutes">
       <header>会议纪要</header>
       <div class="bd">
-        <div class="summary-block"><h4>讨论要点</h4>${summaryHtml || '<p class="note">暂无。</p>'}</div>
-        <div class="summary-block"><h4>待办事项</h4>${todosHtml}</div>
+        ${summaryHtml}
+        <h4 class="minutes-sub">待办</h4>
+        ${todosHtml}
       </div>
     </section>
   </div>

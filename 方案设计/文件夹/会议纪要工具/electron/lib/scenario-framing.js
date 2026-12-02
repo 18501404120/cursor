@@ -41,7 +41,9 @@ const SCENARIO_PROMPT = `你是 ERP 产品「场景梳理」助手。根据【�
 - readMinutes：8～15
 - meetingTopic **禁止**仅为「会议」「会议梳理」，须为 4～24 字的具体业务主题
 - sections：至少 8 章，按会议内容选配 id（不可全空 items/blocks）
-- meetingMinutes：{ summaryBlocks: [{title, paragraphs[]}], todos[] }
+- meetingMinutes：{ points: ["…"], todos: [{ task, owner, due }] }
+  - points：会议纪要正文，6～15 条。每条一句完整的话，语言直白，像对人讲清楚这场会定了什么、为什么这么定；不要公文腔，不要表格，不要小标题，条目本身不要带序号（序号由页面统一加「1、」）
+  - todos：待办，每条含 task（做什么）、owner（谁，没有就空）、due（什么时候，没有就空）
 
 【sections 结构】
 { id, num, title, navTitle, header?, lead?, blocks[] }
@@ -74,6 +76,31 @@ bg · pain · asis · value · types · data · sku · time · roles · open
 
 const NESTED_SCENARIO_KEYS = ['场景梳理页', 'scenarioOverview', 'scenarioFraming', 'scenario', '场景梳理'];
 
+/** 会议纪要统一成「按点」：兼容模型偶发返回的段落格式 */
+function normalizeMeetingMinutes(data) {
+  const mm = data.meetingMinutes;
+  if (!Array.isArray(mm.points)) mm.points = [];
+
+  if (!mm.points.length && Array.isArray(mm.summaryBlocks)) {
+    mm.summaryBlocks.forEach((b) => {
+      (b.paragraphs || []).forEach((p) => {
+        String(p)
+          .split(/\n+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .forEach((s) => mm.points.push(s));
+      });
+    });
+  }
+  if (!mm.points.length && mm.summary) {
+    mm.points = String(mm.summary)
+      .split(/\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (!Array.isArray(mm.todos)) mm.todos = [];
+}
+
 function normalizeAnalysisData(raw) {
   const data = { ...(raw || {}) };
 
@@ -90,7 +117,8 @@ function normalizeAnalysisData(raw) {
   data.meetingTopic = sanitizeFilename(data.meetingTopic) || '会议梳理';
   if (!data.hero) data.hero = data.meetingTopic;
   if (!Array.isArray(data.sections)) data.sections = [];
-  if (!data.meetingMinutes) data.meetingMinutes = { summary: '', todos: [] };
+  if (!data.meetingMinutes) data.meetingMinutes = { points: [], todos: [] };
+  normalizeMeetingMinutes(data);
 
   data.sections.forEach((sec, idx) => {
     if (!sec.id) sec.id = `sec-${idx + 1}`;
@@ -436,16 +464,11 @@ function buildFallbackAnalysis(facts, topicHint) {
     readMinutes: 8,
     sections,
     meetingMinutes: {
-      summaryBlocks: [
-        {
-          title: '会议摘要',
-          paragraphs: [
-            `主题：${topic}`,
-            (facts?.decisions || []).length
-              ? `已拍板：${(facts.decisions || []).slice(0, 5).join('；')}`
-              : '已拍板结论较少，请回看转写原文。',
-          ],
-        },
+      points: [
+        `这场会讨论的是：${topic}`,
+        ...((facts?.decisions || []).length
+          ? (facts.decisions || []).slice(0, 8).map((d) => `已经定下来的：${d}`)
+          : ['这场会拍板的结论不多，建议回看转写原文核对。']),
       ],
       todos: Array.isArray(facts?.todos) ? facts.todos : [],
     },
