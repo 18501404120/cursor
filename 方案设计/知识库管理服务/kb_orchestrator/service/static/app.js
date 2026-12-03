@@ -93,7 +93,9 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(formatApiError(data.detail || data.message || res.statusText));
+      const err = new Error(formatApiError(data.detail || data.message || res.statusText));
+      err.detail = data.detail;
+      throw err;
     }
     return data;
   }
@@ -794,8 +796,18 @@
       await loadGitSystems();
       return { ok, message: data.message || "完成" };
     } catch (err) {
-      const msg = String(err.message || err);
-      setGitRowResult(key, false, msg.replace(/\n/g, "<br>"), {
+      const detail = err.detail || {};
+      const phase = detail.push_ok
+        ? `① 功能分支${detail.push_skipped ? "无变更（已跳过）" : "已推送成功"}；② main ${detail.main_pushed ? "已推送，但工作区恢复失败" : "未完成"}。\n`
+        : detail.pushed ? "远端已推送成功，但工作区恢复未完成。\n" : "";
+      const recovery = detail.recovery_marker
+        ? `自动同步已阻止：请人工核验备份/stash、恢复资料后手动移除标记 ${detail.recovery_marker}。\n`
+        : "";
+      const msg = phase + recovery + String(err.message || err);
+      if (Array.isArray(detail.logs)) {
+        detail.logs.forEach((line) => appendGitLog(`${key}: ${line}`));
+      }
+      setGitRowResult(key, false, escapeHtml(msg).replace(/\n/g, "<br>"), {
         preview_fixable: key === "本地" && action !== "pull",
       });
       appendGitLog(`${key} · ${label} 失败: ${msg}`, "error");

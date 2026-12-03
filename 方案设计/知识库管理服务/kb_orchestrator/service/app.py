@@ -220,10 +220,8 @@ def api_git_pull(system_key: str) -> dict[str, Any]:
     try:
         return git_sync_manager.pull_latest(system_key)
     except GitSyncError as exc:
-        status = 409 if exc.code == "busy" else 400
-        if exc.code == "conflict":
-            status = 409
-        raise HTTPException(status, {"message": str(exc), "details": exc.details, "code": exc.code}) from exc
+        status = 409 if exc.code in {"busy", "conflict", "recovery_required", "restore_failed", "operation_in_progress"} else 400
+        raise HTTPException(status, {"message": str(exc), "details": exc.details, "code": exc.code, **exc.result}) from exc
 
 
 @app.post("/api/git/{system_key}/push")
@@ -233,8 +231,8 @@ def api_git_push(system_key: str) -> dict[str, Any]:
     except GitSyncError as exc:
         if exc.code == "forbidden":
             raise HTTPException(403, str(exc)) from exc
-        status = 409 if exc.code in {"busy", "conflict"} else 400
-        raise HTTPException(status, {"message": str(exc), "details": exc.details, "code": exc.code}) from exc
+        status = 409 if exc.code in {"busy", "conflict", "worktree_in_use", "wrong_branch", "restore_failed", "operation_in_progress", "unpushed_commits", "recovery_required"} else 400
+        raise HTTPException(status, {"message": str(exc), "details": exc.details, "code": exc.code, **exc.result}) from exc
 
 
 @app.post("/api/git/{system_key}/merge-request")
@@ -244,8 +242,8 @@ def api_git_merge_request(system_key: str) -> dict[str, Any]:
     except GitSyncError as exc:
         if exc.code == "forbidden":
             raise HTTPException(403, str(exc)) from exc
-        status = 409 if exc.code in {"busy", "conflict"} else 400
-        raise HTTPException(status, {"message": str(exc), "details": exc.details, "code": exc.code}) from exc
+        status = 409 if exc.code in {"busy", "conflict", "worktree_in_use", "wrong_branch", "restore_failed", "operation_in_progress", "unpushed_commits", "recovery_required"} else 400
+        raise HTTPException(status, {"message": str(exc), "details": exc.details, "code": exc.code, **exc.result}) from exc
 
 
 @app.post("/api/git/{system_key}/fix-preview")

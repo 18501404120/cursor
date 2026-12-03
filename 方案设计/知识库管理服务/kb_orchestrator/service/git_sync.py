@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import http.client
+import fcntl
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -69,10 +72,14 @@ def _is_sensitive_git_path(rel_path: str) -> bool:
 
 
 class GitSyncError(Exception):
-    def __init__(self, message: str, *, details: str = "", code: str = "git_error") -> None:
+    def __init__(
+        self, message: str, *, details: str = "", code: str = "git_error",
+        result: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.details = details
         self.code = code
+        self.result = result or {}
 
 
 @dataclass
@@ -867,15 +874,263 @@ def _status_label(change_count: int, *, can_push: bool = False) -> str:
     return "干净"
 
 
-def _clear_system_worktree_after_push(repo: Path, system_key: str, logs: list[str]) -> None:
-    """推送成功后清理该系统目录的工作区残留（内容已在目标分支远端）。"""
-    _run_git(["checkout", "HEAD", "--", f"{system_key}/"], repo, check=False)
-    clean = _run_git(["clean", "-fd", "--", f"{system_key}/"], repo, check=False)
-    remaining = _count_changes(repo, f"{system_key}/")
-    if remaining == 0:
-        logs.append(f"已清理 {system_key}/ 本地工作区（推送完成）")
-    else:
-        logs.append(f"WARN: {system_key}/ 仍有 {remaining} 个本地变更未清理")
+def _recovery_marker_path(repo: Path) -> Path:
+    git_dir = _run_git(["rev-parse", "--absolute-git-dir"], repo).stdout.strip()
+    return Path(git_dir) / "recovery-required.json"
+
+
+def _ensure_recovery_complete(repo: Path) -> None:
+    marker = _recovery_marker_path(repo)
+    if marker.exists():
+        try:
+            info = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+        raise GitSyncError(
+            "此工作区有未核验的恢复记录，已阻止后续 Git 写操作；请先人工检查备份/stash、恢复资料并核验，确认后再手动移除恢复标记",
+            details=f"恢复标记: {marker}\n备份位置: {info.get('backup_path')}\nstash OID: {info.get('stash_oid')}",
+            code="recovery_required", result={"recovery_marker": str(marker), **info},
+        )
+
+
+@contextmanager
+def _erp_write_guard(repo: Path):
+    """common-dir 锁覆盖全部两阶段；linked worktree/独立服务进程共用。"""
+    if not _is_git_repo(repo):
+        raise GitSyncError("ERP_product 不是 Git 仓库")
+    common = _run_git(["rev-parse", "--git-common-dir"], repo).stdout.strip()
+    lock_path = (repo / common).resolve() / "kb-sync.lock"
+    with lock_path.open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise GitSyncError("同一 Git 仓库已有服务进程正在同步，请稍后重试", code="busy",
+                               details=str(lock_path)) from exc
+        try:
+            _ensure_recovery_complete(repo)
+            yield
+        except Exception as error:
+            marker = _recovery_marker_path(repo)
+            if marker.exists():
+                try:
+                    info = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    info = {}
+                exc = error if isinstance(error, GitSyncError) else GitSyncError("Git 同步中断，工作区恢复尚未核验", details=str(error), code="restore_failed")
+                exc.result.update({"recovery_marker": str(marker), **info})
+                exc.details += f"\n恢复标记: {marker}；请人工核验恢复后手动移除"
+                if exc is not error:
+                    raise exc from error
+            raise
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _ensure_branch_available(repo: Path, *branches: str) -> None:
+    """使用 NUL 分隔的原始路径，不能按行解析（路径可以含空格/换行）。"""
+    listing = _run_git(["worktree", "list", "--porcelain", "-z"], repo)
+    worktree = ""
+    for field in listing.stdout.split("\0"):
+        if field.startswith("worktree "):
+            worktree = field[len("worktree "):]
+        elif field.startswith("branch refs/heads/"):
+            branch = field[len("branch refs/heads/"):]
+            if branch in branches and Path(worktree).resolve() != repo.resolve():
+                raise GitSyncError(
+                    f"分支 {branch} 已被其他 worktree 占用：{worktree}；请先在该目录释放分支",
+                    details=worktree, code="worktree_in_use",
+                    result={"worktree_path": worktree, "branch": branch},
+                )
+
+
+def _ensure_no_git_operation(repo: Path) -> None:
+    for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"):
+        path = _run_git(["rev-parse", "--git-path", marker], repo).stdout.strip()
+        if (repo / path).exists():
+            raise GitSyncError(
+                "仓库存在未完成的 merge/rebase/cherry-pick，请先手动处理；本次未修改工作区",
+                details=path, code="operation_in_progress",
+            )
+    if _run_git(["diff", "--name-only", "--diff-filter=U"], repo).stdout.strip():
+        raise GitSyncError("仓库存在未解决冲突，请先手动处理", code="operation_in_progress")
+
+
+def _system_has_changes(repo: Path, system_key: str) -> bool:
+    return bool(_run_git(["status", "--porcelain", "-z", "--", f"{system_key}/"], repo).stdout)
+
+
+def _preflight_erp_push(repo: Path, system_key: str, *, merge_main: bool = False) -> bool:
+    if not _is_git_repo(repo):
+        raise GitSyncError("ERP_product 不是 Git 仓库")
+    _ensure_no_git_operation(repo)
+    changed = _system_has_changes(repo, system_key)
+    feature = _erp_push_branch(system_key)
+    if changed:
+        _ensure_branch_available(repo, feature, *(('main',) if merge_main else ()))
+    if changed and _current_branch(repo) != feature:
+        raise GitSyncError(
+            f"{system_key} 有待推送资料，但当前不在 {feature}；请先手动安全切换到该功能分支再推送，禁止回放旧分支快照",
+            code="wrong_branch",
+        )
+    if not changed:
+        # push 失败可能留下已提交但未推送的增量，不能仅凭工作区干净宣称 no-op。
+        local_feature = _ref_exists(repo, f"refs/heads/{feature}")
+        if merge_main:
+            if not _fetch_origin_refs(repo, "main", feature):
+                _run_git(["fetch", "origin", "main"], repo)
+                _run_git(["fetch", "origin", feature], repo)
+        elif local_feature:
+            _run_git(["fetch", "origin", feature], repo)
+        if local_feature:
+            _, unpushed = _ahead_behind(repo, f"origin/{feature}", feature)
+            if unpushed is None or unpushed > 0:
+                raise GitSyncError(
+                    f"功能分支 {feature} 存在未推送或无法确认的本地提交，不能作为无变更跳过；请先检查并手动 git push origin {feature}，再重试合并",
+                    code="unpushed_commits",
+                )
+        if merge_main:
+            # 无文件变化时，仅当已有功能分支确实有待合并提交才需要 main。
+            source = _feature_head_ref(repo)
+            if source:
+                _, ahead = _ahead_behind(repo, "origin/main", source)
+                if ahead != 0:
+                    _ensure_branch_available(repo, "main")
+    return changed
+
+
+@dataclass
+class _WorkspaceRecovery:
+    """仅用于 ERP 推送/合并：精确记录原位置与本次 stash，失败保留恢复材料。"""
+    repo: Path
+    system_key: str
+    branch: str = field(init=False)
+    sha: str = field(init=False)
+    stash_oid: str | None = None
+    backup_dir: Path | None = None
+    restore_attempted: bool = False
+    restored: bool = False
+    stash_applied: bool = False
+
+    def __post_init__(self) -> None:
+        self.branch = _current_branch(self.repo)
+        self.sha = _run_git(["rev-parse", "HEAD"], self.repo).stdout.strip()
+
+    def info(self) -> dict[str, Any]:
+        return {"backup_path": str(self.backup_dir) if self.backup_dir else None,
+                "stash_oid": self.stash_oid,
+                "recovery_marker": str(_recovery_marker_path(self.repo))}
+
+    def mark_required(self) -> None:
+        marker = _recovery_marker_path(self.repo)
+        temporary = marker.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps({
+            "original_branch": self.branch, "original_sha": self.sha, **self.info(),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(marker)
+
+    def save(self) -> None:
+        try:
+            self._save_workspace()
+        except Exception:
+            # 备份/stash 部分失败也不能自动假定没有副作用。
+            self.restore_attempted = True
+            self.mark_required()
+            raise
+
+    def _save_workspace(self) -> None:
+        # 先落持久标记，进程在 stash/checkout 期间终止也不能被下一次同步掩盖。
+        self.mark_required()
+        if not _run_git(["status", "--porcelain", "-z"], self.repo).stdout:
+            return
+        self.backup_dir = Path(tempfile.mkdtemp(prefix="kb-git-backup-"))
+        self.mark_required()
+        system = self.repo / self.system_key
+        if system.is_dir():
+            shutil.copytree(system, self.backup_dir / self.system_key, symlinks=True)
+        token = f"kb-sync-{uuid.uuid4().hex}"
+        stash = _run_git(["stash", "push", "--include-untracked", "-m", token], self.repo, check=False)
+        # stash 属于所有 linked worktree 共享的 ref，绝不能假定 stash@{0} 是本次条目。
+        entries = _run_git(["stash", "list", "--format=%H%x00%gs"], self.repo).stdout
+        for line in entries.splitlines():
+            oid, _, subject = line.partition("\0")
+            if subject.endswith(token):
+                self.stash_oid = oid
+                break
+        self.mark_required()
+        (self.backup_dir / "recovery.json").write_text(json.dumps({
+            "branch": self.branch, "sha": self.sha, **self.info(),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not stash.ok or not self.stash_oid:
+            # stash 失败可能已部分改写工作区：保留现状，不继续 checkout/merge。
+            self.restore_attempted = True
+            raise self.error("暂存本地变更失败，已停止；请检查备份与 stash", stash.text)
+        if _run_git(["status", "--porcelain", "-z"], self.repo).stdout:
+            self.restore_attempted = True
+            raise self.error("stash 后工作区仍不干净，已停止")
+
+    def error(self, message: str, details: str = "") -> GitSyncError:
+        self.mark_required()
+        recovery = f"备份位置: {self.backup_dir or '无文件备份'}\nstash OID: {self.stash_oid or '未创建'}\n恢复标记: {_recovery_marker_path(self.repo)}"
+        return GitSyncError(message, details=f"{details}\n{recovery}".strip(),
+                            code="restore_failed", result=self.info())
+
+    def apply(self, expected_sha: str) -> None:
+        if (_current_branch(self.repo) != self.branch or
+                _run_git(["rev-parse", "HEAD"], self.repo).stdout.strip() != expected_sha):
+            self.restore_attempted = True
+            raise self.error("应用 stash 前分支/SHA 校验失败，已停止")
+        if self.stash_oid and not self.stash_applied:
+            applied = _run_git(["stash", "apply", "--index", self.stash_oid], self.repo, check=False)
+            if not applied.ok:
+                self.restore_attempted = True
+                raise self.error("stash 增量恢复失败，已停止；请保留工作区并手动处理", applied.text)
+            self.stash_applied = True
+
+    def restore(self, expected_sha: str) -> None:
+        if self.restored or self.restore_attempted:
+            return
+        self.restore_attempted = True
+        if _current_branch(self.repo) != self.branch:
+            if self.branch == "HEAD":
+                checkout_args = ["checkout", "--detach", expected_sha]
+            else:
+                _ensure_branch_available(self.repo, self.branch)
+                ref = _run_git(["rev-parse", f"refs/heads/{self.branch}"], self.repo)
+                if ref.stdout.strip() != expected_sha:
+                    raise self.error("原分支 SHA 已改变，拒绝自动恢复")
+                checkout_args = ["checkout", self.branch]
+            checkout = _run_git(checkout_args, self.repo, check=False)
+            if not checkout.ok:
+                raise self.error("无法切回原分支，保留备份与 stash", checkout.text)
+        if (_current_branch(self.repo) != self.branch or
+                _run_git(["rev-parse", "HEAD"], self.repo).stdout.strip() != expected_sha):
+            raise self.error("恢复分支/SHA 校验失败，未应用 stash")
+        self.apply(expected_sha)
+        self.restored = True
+        _recovery_marker_path(self.repo).unlink(missing_ok=True)
+
+    def finish(self) -> None:
+        if self.restored and self.backup_dir:
+            shutil.rmtree(self.backup_dir, ignore_errors=True)
+
+    def recover_failure(self, exc: Exception, expected_sha: str) -> None:
+        if not self.restore_attempted:
+            # 入口已拒绝原有未完成操作；这里只中止本次命令创建的 merge。
+            merge_head = _run_git(["rev-parse", "--git-path", "MERGE_HEAD"], self.repo).stdout.strip()
+            if (self.repo / merge_head).exists():
+                aborted = _run_git(["merge", "--abort"], self.repo, check=False)
+                if not aborted.ok:
+                    raise self.error("无法中止本次 merge，未恢复/清理工作区", aborted.text) from exc
+            try:
+                self.restore(expected_sha)
+            except GitSyncError as recovery_error:
+                recovery_error.result.update(getattr(exc, "result", {}))
+                recovery_error.details = f"原始错误: {exc}\n{recovery_error.details}"
+                raise recovery_error from exc
+        if isinstance(exc, GitSyncError):
+            exc.result.update(self.info())
+            if self.backup_dir:
+                exc.details += f"\n备份位置: {self.backup_dir}\nstash OID: {self.stash_oid or '未创建'}"
 
 
 @dataclass
@@ -1029,7 +1284,8 @@ class GitSyncManager:
                 return self._pull_local(paths)
             if key in CODE_REPO_KEYS:
                 return self._pull_code(key, paths)
-            return self._pull_erp(key, paths)
+            with _erp_write_guard(paths.erp_product_dir):
+                return self._pull_erp(key, paths)
         finally:
             self._end()
 
@@ -1041,7 +1297,9 @@ class GitSyncManager:
         try:
             if key == LOCAL_SYSTEM_KEY:
                 return self._push_local(WorkspacePaths.resolve(erp_root))
-            return self._push_erp_system(key, WorkspacePaths.resolve(erp_root))
+            paths = WorkspacePaths.resolve(erp_root)
+            with _erp_write_guard(paths.erp_product_dir):
+                return self._push_erp_system(key, paths)
         finally:
             self._end()
 
@@ -1054,69 +1312,72 @@ class GitSyncManager:
         self._begin("merge-request", key)
         try:
             paths = WorkspacePaths.resolve(erp_root)
-            logs: list[str] = [f"===== ① 推送到 {ERP_PRODUCT_PUSH_BRANCH} ====="]
-            push_result = self._push_erp_system(key, paths)
-            logs.extend(push_result.get("logs") or [])
-            push_skipped = bool(push_result.get("skipped"))
-            if push_skipped:
-                logs.append(f"{key}：无变更，无需推送，继续合并 main")
-            elif push_result.get("message"):
-                logs.append(str(push_result["message"]))
-
-            logs.append(f"===== ② 合并 {ERP_PRODUCT_PUSH_BRANCH} → main =====")
-            merge_result = self._merge_feature_into_main(key, paths)
-            logs.extend(merge_result.get("logs") or [])
-
-            if push_skipped:
-                push_part = f"{key}：功能分支无新变更（{ERP_PRODUCT_PUSH_BRANCH}）"
-            else:
-                push_part = (
-                    push_result.get("message")
-                    or f"{key}：已推送到 {ERP_PRODUCT_PUSH_BRANCH}"
-                )
-            merge_part = merge_result.get("message") or f"{key}：已合并到 main"
-            return {
-                **merge_result,
-                "push_ok": bool(push_result.get("ok")),
-                "push_skipped": push_skipped,
-                "skipped": push_skipped and bool(merge_result.get("skipped")),
-                "message": f"{push_part}；{merge_part}",
-                "logs": logs,
-            }
+            with _erp_write_guard(paths.erp_product_dir):
+                return self._push_and_merge_main(key, paths)
         finally:
             self._end()
+
+    def _push_and_merge_main(self, key: str, paths: WorkspacePaths) -> dict[str, Any]:
+        _preflight_erp_push(paths.erp_product_dir, key, merge_main=True)
+        logs: list[str] = [f"===== ① 推送到 {ERP_PRODUCT_PUSH_BRANCH} ====="]
+        push_result = self._push_erp_system(key, paths)
+        logs.extend(push_result.get("logs") or [])
+        push_skipped = bool(push_result.get("skipped"))
+        if push_skipped:
+            logs.append(f"{key}：无变更，无需推送，继续合并 main")
+        elif push_result.get("message"):
+            logs.append(str(push_result["message"]))
+
+        logs.append(f"===== ② 合并 {ERP_PRODUCT_PUSH_BRANCH} → main =====")
+        try:
+            merge_result = self._merge_feature_into_main(key, paths)
+        except Exception as error:
+            exc = error if isinstance(error, GitSyncError) else GitSyncError("合并 main 阶段异常", details=str(error))
+            logs.extend(exc.result.get("logs") or [])
+            logs.append(f"② 未完成: {exc}")
+            exc.result.update({
+                "action": "merge-request", "system": key,
+                "push_ok": bool(push_result.get("ok")), "push_skipped": push_skipped,
+                "push_result": push_result, "merge_ok": False,
+                "stages": {"push": push_result, "merge": {"ok": False, "code": exc.code, "message": str(exc)}},
+                "logs": logs,
+            })
+            if exc is error:
+                raise
+            raise exc from error
+        logs.extend(merge_result.get("logs") or [])
+
+        if push_skipped:
+            push_part = f"{key}：功能分支无新变更（{ERP_PRODUCT_PUSH_BRANCH}）"
+        else:
+            push_part = (
+                push_result.get("message")
+                or f"{key}：已推送到 {ERP_PRODUCT_PUSH_BRANCH}"
+            )
+        merge_part = merge_result.get("message") or f"{key}：已合并到 main"
+        return {
+            **merge_result,
+            "push_ok": bool(push_result.get("ok")),
+            "push_skipped": push_skipped,
+            "merge_ok": bool(merge_result.get("ok")),
+            "stages": {"push": push_result, "merge": merge_result},
+            "skipped": push_skipped and bool(merge_result.get("skipped")),
+            "message": f"{push_part}；{merge_part}",
+            "logs": logs,
+        }
 
     def _merge_feature_into_main(self, system_key: str, paths: WorkspacePaths) -> dict[str, Any]:
         repo = paths.erp_product_dir
         if not _is_git_repo(repo):
             raise GitSyncError("ERP_product 不是 Git 仓库")
 
+        _ensure_no_git_operation(repo)
         feature = ERP_PRODUCT_PUSH_BRANCH
         base = "main"
-        original_branch = _current_branch(repo)
-        logs: list[str] = [
-            f"源分支: {feature}",
-            f"目标分支: {base}",
-            f"原始分支: {original_branch}",
-        ]
-        stash_created = False
-        switched = False
-        restored = False
-
-        def restore_workspace() -> None:
-            nonlocal restored
-            if restored:
-                return
-            restored = True
-            if switched and original_branch and original_branch != base:
-                _run_git(["checkout", original_branch], repo, check=False)
-                logs.append(f"已切回 {original_branch}")
-            if stash_created:
-                pop = _run_git(["stash", "pop"], repo, check=False)
-                if pop.ok:
-                    logs.append("已恢复 stash")
-                else:
-                    logs.append("WARN: stash pop 失败，请手动处理 stash")
+        recovery = _WorkspaceRecovery(repo, system_key)
+        expected_sha = recovery.sha
+        logs: list[str] = [f"源分支: {feature}", f"目标分支: {base}", f"原始分支: {recovery.branch}"]
+        main_pushed = False
 
         try:
             fetched = _fetch_origin_refs(repo, base, feature)
@@ -1141,30 +1402,16 @@ class GitSyncManager:
                     "logs": logs,
                 }
 
-            if _count_changes(repo) > 0:
-                stash = _run_git(
-                    [
-                        "stash",
-                        "push",
-                        "--include-untracked",
-                        "-m",
-                        f"wip-before-merge-main-{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                    ],
-                    repo,
-                    check=False,
-                )
-                if stash.returncode == 0 and "No local changes" not in stash.stdout:
-                    stash_created = True
-                    logs.append("已 stash 工作区变更")
-
-            if original_branch != base:
+            _ensure_branch_available(repo, base)
+            recovery.save()
+            if recovery.branch != base:
+                _ensure_branch_available(repo, base)  # checkout 前再次防御外部 worktree 变化
                 checkout = _run_git(["checkout", base], repo, check=False)
                 if not checkout.ok:
                     raise GitSyncError(f"无法切换到 {base}", details=checkout.text)
-                switched = True
                 logs.append(f"已切换到 {base}")
 
-            pull = _run_git(["pull", "--no-edit", "origin", base], repo, check=False)
+            pull = _run_git(["pull", "--no-rebase", "--no-edit", "origin", base], repo, check=False)
             if not pull.ok:
                 conflict_files = _run_git(
                     ["diff", "--name-only", "--diff-filter=U"], repo, check=False
@@ -1179,6 +1426,8 @@ class GitSyncManager:
                     )
                 raise GitSyncError("pull origin/main 失败", details=pull.text)
             logs.append("已 pull origin/main")
+            if recovery.branch == base:
+                expected_sha = _run_git(["rev-parse", "HEAD"], repo).stdout.strip()
 
             merge = _run_git(["merge", "--no-edit", source_ref], repo, check=False)
             if not merge.ok:
@@ -1197,12 +1446,16 @@ class GitSyncManager:
             else:
                 logs.append(f"已合并 {source_ref} → main")
 
+            if recovery.branch == base:
+                expected_sha = _run_git(["rev-parse", "HEAD"], repo).stdout.strip()
             push = _run_git(["push", "origin", base], repo, check=False)
             if not push.ok:
                 raise GitSyncError("push origin/main 失败", details=push.text)
+            main_pushed = True
             logs.append("已 push origin/main")
 
-            restore_workspace()
+            recovery.restore(expected_sha)
+            recovery.finish()
             return {
                 "ok": True,
                 "action": "merge-request",
@@ -1211,9 +1464,10 @@ class GitSyncManager:
                 "message": f"{system_key}：已将 {feature} 合并到 main 并推送",
                 "logs": logs,
             }
-        except Exception:
-            _run_git(["merge", "--abort"], repo, check=False)
-            restore_workspace()
+        except Exception as exc:
+            if isinstance(exc, GitSyncError):
+                exc.result.update({"main_pushed": main_pushed, "logs": logs})
+            recovery.recover_failure(exc, expected_sha)
             raise
 
     def fix_local_preview(self, *, erp_root=None) -> dict[str, Any]:
@@ -1589,9 +1843,10 @@ class GitSyncManager:
         repo = paths.erp_product_dir
         if not _is_git_repo(repo):
             raise GitSyncError("ERP_product 不是 Git 仓库")
-        original_branch = _current_branch(repo)
-        logs: list[str] = [f"ERP_product 当前分支: {original_branch}"]
-        stash_created = False
+        _ensure_no_git_operation(repo)
+        recovery = _WorkspaceRecovery(repo, system_key)
+        expected_sha = recovery.sha
+        logs: list[str] = [f"ERP_product 当前分支: {recovery.branch}"]
 
         try:
             fetch = _run_git(["fetch", "origin", "main"], repo, check=False)
@@ -1599,10 +1854,7 @@ class GitSyncManager:
                 raise GitSyncError("fetch origin/main 失败", details=fetch.text)
             logs.append("已 fetch origin/main")
 
-            stash_created, stash_logs = _stash_wip(
-                repo, f"wip-before-pull-main-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            )
-            logs.extend(stash_logs)
+            recovery.save()
 
             merge = _run_git(["merge", "--no-edit", "origin/main"], repo, check=False)
             if not merge.ok:
@@ -1631,11 +1883,10 @@ class GitSyncManager:
             else:
                 logs.append("已合并 origin/main（或已是最新）")
 
-            if stash_created:
-                restored, restore_msg = _restore_stash(repo)
-                logs.append(restore_msg)
-                if not restored:
-                    logs.append("提示：如不需要 stash 中的旧文件，可执行 git stash drop")
+            expected_sha = _run_git(["rev-parse", "HEAD"], repo).stdout.strip()
+            recovery.restore(expected_sha)
+            recovery.finish()
+            logs.append("已按本次 stash OID 恢复本地变更")
 
             return {
                 "ok": True,
@@ -1646,9 +1897,8 @@ class GitSyncManager:
                 "message": f"{system_key}：已同步 origin/main 到当前分支",
                 "logs": logs,
             }
-        except Exception:
-            if stash_created:
-                _restore_stash(repo)
+        except Exception as exc:
+            recovery.recover_failure(exc, expected_sha)
             raise
 
     def _pull_local(self, paths: WorkspacePaths) -> dict[str, Any]:
@@ -1683,150 +1933,73 @@ class GitSyncManager:
     def _push_erp_system(self, system_key: str, paths: WorkspacePaths) -> dict[str, Any]:
         if system_key not in SYSTEM_BRANCH_MAP:
             raise GitSyncError(f"未配置 {system_key} 的目标分支")
-
-        target_branch = _erp_push_branch(system_key)
-
         repo = paths.erp_product_dir
-        if not _is_git_repo(repo):
-            raise GitSyncError("ERP_product 不是 Git 仓库")
-
-        system_path = paths.system_dir(system_key)
-        if not system_path.is_dir():
-            raise GitSyncError(f"系统目录不存在: {system_key}")
-
-        changes = _run_git(["status", "--short", "--", f"{system_key}/"], repo, check=False)
-        if not changes.stdout.strip():
+        target_branch = _erp_push_branch(system_key)
+        if not _preflight_erp_push(repo, system_key):
             return {
-                "ok": True,
-                "action": "push",
-                "system": system_key,
-                "skipped": True,
-                "message": f"{system_key}：无变更，无需推送",
-                "logs": [],
+                "ok": True, "action": "push", "system": system_key, "skipped": True,
+                "message": f"{system_key}：无变更，无需推送", "logs": [],
             }
 
-        original_branch = _current_branch(repo)
-        logs: list[str] = [f"原始分支: {original_branch}"]
-        backup_dir = Path(tempfile.mkdtemp(prefix="kb-git-backup-"))
-        stash_created = False
-        switched = False
-        restored = False
-
-        def restore_workspace() -> None:
-            nonlocal restored
-            if restored:
-                return
-            restored = True
-            if switched and original_branch and original_branch != target_branch:
-                _run_git(["checkout", original_branch], repo, check=False)
-                logs.append(f"已切回 {original_branch}")
-            if stash_created:
-                pop = _run_git(["stash", "pop"], repo, check=False)
-                if pop.ok:
-                    logs.append("已恢复 stash")
-                else:
-                    logs.append("WARN: stash pop 失败，请手动处理 stash")
-
+        recovery = _WorkspaceRecovery(repo, system_key)
+        expected_sha = recovery.sha
+        logs: list[str] = [f"原始分支: {recovery.branch}"]
+        pushed = False
         try:
-            shutil.copytree(system_path, backup_dir / system_key)
-            logs.append(f"已备份 {system_key}/")
-
-            stash = _run_git(
-                [
-                    "stash",
-                    "push",
-                    "--include-untracked",
-                    "-m",
-                    f"wip-before-kb-push-{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                ],
-                repo,
-                check=False,
-            )
-            if stash.returncode == 0 and "No local changes" not in stash.stdout:
-                stash_created = True
-                logs.append("已 stash 工作区变更")
-
-            if original_branch != target_branch:
-                checkout = _run_git(["checkout", target_branch], repo, check=False)
-                if not checkout.ok:
-                    raise GitSyncError(f"无法切换到 {target_branch}", details=checkout.text)
-                switched = True
-                logs.append(f"已切换到 {target_branch}")
-
-            pull = _run_git(["pull", "--no-edit", "origin", target_branch], repo, check=False)
+            _ensure_branch_available(repo, target_branch)
+            recovery.save()
+            # 不切换旧分支、不回放整个目录。当前分支必须仍是刚刚预检的 feature。
+            if (_current_branch(repo) != target_branch or
+                    _run_git(["rev-parse", "HEAD"], repo).stdout.strip() != expected_sha):
+                raise recovery.error("工作区分支/SHA 在预检后发生变化，已停止")
+            _ensure_branch_available(repo, target_branch)
+            pull = _run_git(["pull", "--no-rebase", "--no-edit", "origin", target_branch], repo, check=False)
             if not pull.ok:
-                conflict_files = _run_git(
-                    ["diff", "--name-only", "--diff-filter=U"], repo, check=False
-                )
-                files = [line for line in conflict_files.stdout.splitlines() if line.strip()]
-                _run_git(["merge", "--abort"], repo, check=False)
-                if files:
-                    raise GitSyncError(
-                        f"拉取 origin/{target_branch} 发生冲突，请本地解决后重试",
-                        details="\n".join(files),
-                        code="conflict",
-                    )
-                raise GitSyncError(f"pull {target_branch} 失败", details=pull.text)
+                raise GitSyncError(f"pull {target_branch} 失败，请处理冲突后重试", details=pull.text, code="conflict")
+            expected_sha = _run_git(["rev-parse", "HEAD"], repo).stdout.strip()
             logs.append(f"已 pull origin/{target_branch}")
 
-            _fetch_origin_ref(repo, "main")
-            merge_main = _run_git(["merge", "--no-edit", "origin/main"], repo, check=False)
-            if not merge_main.ok:
-                conflict_files = _run_git(
-                    ["diff", "--name-only", "--diff-filter=U"], repo, check=False
-                )
-                files = [line for line in conflict_files.stdout.splitlines() if line.strip()]
-                _run_git(["merge", "--abort"], repo, check=False)
-                raise GitSyncError(
-                    "合并 origin/main 到功能分支发生冲突，请本地解决后重试",
-                    details="\n".join(files) or merge_main.text,
-                    code="conflict",
-                )
+            _run_git(["fetch", "origin", "main"], repo)
+            merge = _run_git(["merge", "--no-edit", "origin/main"], repo, check=False)
+            if not merge.ok:
+                raise GitSyncError("合并 origin/main 到功能分支失败，请本地处理后重试", details=merge.text, code="conflict")
+            expected_sha = _run_git(["rev-parse", "HEAD"], repo).stdout.strip()
             logs.append("已合并 origin/main 到功能分支")
 
-            if system_path.exists():
-                shutil.rmtree(system_path)
-            shutil.copytree(backup_dir / system_key, system_path)
-
-            status = _run_git(["status", "--short", "--", f"{system_key}/"], repo, check=False)
-            committed = False
-            if status.stdout.strip():
+            # stash 的三方增量应用保留远端新增文件；同一内容冲突时停止，绝不删除目录复制旧快照。
+            recovery.apply(expected_sha)
+            committed = _system_has_changes(repo, system_key)
+            if committed:
                 _run_git(["add", "--", f"{system_key}/"], repo)
                 commit_msg = (
                     f"docs({system_key}): 知识库同步 {_now_label()[:10]}\n\n"
-                    "由知识库管理服务推送，基于最新代码增量同步知识库。"
+                    "由知识库管理服务推送，基于最新代码增量同步知识库。\n\n"
+                    "Co-Authored-By: Claude Code <noreply@anthropic.com>"
                 )
-                _run_git(["commit", "-m", commit_msg], repo)
-                committed = True
+                # stash --index 还原的其他系统暂存内容不能混入本次提交。
+                _run_git(["commit", "--only", "-m", commit_msg, "--", f"{system_key}/"], repo)
+                expected_sha = _run_git(["rev-parse", "HEAD"], repo).stdout.strip()
                 logs.append(f"已提交 {system_key}/ 变更")
 
             push = _run_git(["push", "origin", target_branch], repo, check=False)
             if not push.ok:
                 raise GitSyncError(f"push {target_branch} 失败", details=push.text)
+            pushed = True
             logs.append(f"已 push origin/{target_branch}")
-
-            restore_workspace()
-            _clear_system_worktree_after_push(repo, system_key, logs)
-
-            message = f"{system_key}：已推送到 {target_branch}"
-            if not committed:
-                message += "（无文件差异）"
-
+            recovery.restore(expected_sha)
+            # 成功也保留精确 stash OID 作为手动恢复点（不操作共享 stash 栈的最新条目）。
+            logs.append(f"本地资料保留；恢复点 stash OID: {recovery.stash_oid}")
+            recovery.finish()
             return {
-                "ok": True,
-                "action": "push",
-                "system": system_key,
-                "branch": target_branch,
-                "committed": committed,
-                "message": message,
-                "logs": logs,
+                "ok": True, "action": "push", "system": system_key, "branch": target_branch,
+                "committed": committed, "pushed": pushed, "stash_oid": recovery.stash_oid,
+                "message": f"{system_key}：已推送到 {target_branch}", "logs": logs,
             }
-        except Exception:
-            _run_git(["merge", "--abort"], repo, check=False)
-            restore_workspace()
+        except Exception as exc:
+            if isinstance(exc, GitSyncError):
+                exc.result.update({"pushed": pushed, "logs": logs})
+            recovery.recover_failure(exc, expected_sha)
             raise
-        finally:
-            shutil.rmtree(backup_dir, ignore_errors=True)
 
     def _push_local(self, paths: WorkspacePaths) -> dict[str, Any]:
         repo = paths.local_dir

@@ -44,6 +44,17 @@ PYTHONPATH=. python -m kb_orchestrator.service.app
 
 需先配置 `.env` 中的 `CURSOR_API_KEY`。
 
+### Git 同步安全限制
+
+- ERP 系统有待推送文件时，必须已在 `feature-chengkaiwu-xiaoshou` 分支；旧分支/游离 HEAD 不自动回放目录快照，请先手动安全迁移资料、切换分支。
+- 合并前预检所需分支是否被其他 linked worktree 占用；占用返回 `worktree_in_use`（409）及目录，不自动释放或修改其他 worktree。无文件变化且没有待合并提交时跳过，不占用 main。
+- 工作区干净但功能分支仍有未推送提交（例如上次 push 失败）时返回 `unpushed_commits`（409），请先检查并手动推送功能分支，避免重试被误报为已同步。
+- 拒绝存在未完成 merge/rebase 的仓库。推送前暂存工作区，拉取远端后按本次 **stash OID** 以 `apply --index` 恢复增量，保留远端新文件；冲突则停止，不整目录覆盖，也不执行目录 clean。
+- 成功后资料留在功能分支工作区；恢复点 stash 暂保留（不会 pop 共享栈中的最新条目），可按返回 OID 手动检查/清理。恢复失败时保留备份目录及 stash OID，按 API/UI 提示人工恢复，不要盲目再次同步。
+- ERP 拉取/推送/合并在 Git common-dir 的 `kb-sync.lock` 上使用跨进程文件锁，linked worktree 和多个服务实例共用；占用时返回 `busy`（409），锁覆盖完整两阶段。该锁不约束外部 Git/编辑器操作。
+- stash/切分支前在当前工作区 Git dir 写入 `recovery-required.json`，成功校验分支/SHA并恢复后自动移除；恢复失败、保存部分失败或进程中断则保留。后续 ERP 写操作返回 `recovery_required`（409），请按标记中的原 branch/SHA、备份路径和 stash OID 人工检查恢复，确认资料完整后才手动移除标记；不要直接删除标记重试。普通业务错误但恢复成功不会阻断后续操作。
+- 「合并main」分两阶段，main 失败不会回滚已成功的功能分支推送；API 返回阶段结果，UI 显示已完成阶段。main 合并的是整个功能分支，不仅是当前系统。请勿在同步过程中从其他工具修改同一个工作区。
+
 ## 配置密钥（推荐：本地文件夹）
 
 在编排器目录创建 `.env`（已加入 `.gitignore`，不会进 git）：
