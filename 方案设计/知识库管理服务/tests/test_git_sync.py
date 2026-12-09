@@ -107,6 +107,24 @@ class GitSyncTests(unittest.TestCase):
         self.assertEqual(mock_pull.call_args.args[0], CODE_REPO_BACKEND)
         self.assertTrue(result["ok"])
 
+    def test_run_git_network_command_times_out(self) -> None:
+        with patch(
+            "kb_orchestrator.service.git_sync.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["git", "fetch"], timeout=60),
+        ):
+            with self.assertRaises(GitSyncError) as caught:
+                _run_git(["fetch", "origin", "main"], Path("."), check=False)
+        self.assertEqual(caught.exception.code, "timeout")
+
+    def test_run_git_local_command_has_no_timeout(self) -> None:
+        with patch("kb_orchestrator.service.git_sync.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                args=["git"], returncode=0, stdout="true\\n", stderr=""
+            )
+            result = _run_git(["rev-parse", "--is-inside-work-tree"], Path("."))
+        self.assertIsNone(run.call_args.kwargs["timeout"])
+        self.assertTrue(result.ok)
+
     @patch("kb_orchestrator.service.git_sync._save_vs_main_snapshot")
     @patch("kb_orchestrator.service.git_sync._load_vs_main_snapshot", return_value={})
     @patch("kb_orchestrator.service.git_sync._fetch_origin_refs", return_value=True)

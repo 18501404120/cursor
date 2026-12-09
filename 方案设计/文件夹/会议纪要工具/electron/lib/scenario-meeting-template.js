@@ -179,6 +179,34 @@ function stripLeadingNumber(text) {
     .replace(/^\d+\s*[、.．)）]\s*/, '');
 }
 
+/** 会议纪要单独落成 markdown，不进场景梳理 HTML。条目用「1、」便于粘贴。 */
+function buildMinutesMarkdown(data, meta) {
+  const topic = data.meetingTopic || '会议';
+  const points = data.meetingMinutes?.points || [];
+  const todos = data.meetingMinutes?.todos || [];
+
+  const lines = [`# ${topic} · 会议纪要`, ''];
+  const metaBits = [meta.meetingDate, meta.durationLabel ? `时长 ${meta.durationLabel}` : ''].filter(Boolean);
+  if (metaBits.length) lines.push(metaBits.join(' · '), '');
+  if (data.hero) lines.push(data.hero, '');
+
+  lines.push('## 结论', '');
+  if (points.length) {
+    points.forEach((p, i) => lines.push(`${i + 1}、${stripLeadingNumber(p)}`));
+  } else {
+    lines.push('这场会没有整理出明确结论。');
+  }
+
+  lines.push('', '## 待办', '');
+  if (todos.length) {
+    todos.forEach((t, i) => lines.push(`${i + 1}、${stripLeadingNumber(formatTodoPoint(t))}`));
+  } else {
+    lines.push('这次会没有明确的待办。');
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
 /** 待办写成一句人话，而不是表格行 */
 function formatTodoPoint(todo) {
   if (typeof todo === 'string') return todo;
@@ -205,7 +233,6 @@ function buildScenarioHtml(data, meta) {
     subtitle,
     readMinutes,
     sections = [],
-    meetingMinutes = {},
   } = data;
 
   const openSec = sections.find((s) => s.id === 'open');
@@ -216,10 +243,12 @@ function buildScenarioHtml(data, meta) {
       : '';
 
   const navLinks = sections
+    .filter((s) => s.id !== 'minutes')
     .map((s) => `<a href="#${escapeHtml(s.id)}">${escapeHtml(s.navTitle || s.title || s.id)}</a>`)
     .join('');
 
   const sectionHtml = sections
+    .filter((s) => s.id !== 'minutes')
     .map((s, idx) => {
       return `<section id="${escapeHtml(s.id)}">
       <header>${escapeHtml(sectionHeaderLabel(s, idx))}</header>
@@ -227,18 +256,6 @@ function buildScenarioHtml(data, meta) {
     </section>`;
     })
     .join('\n');
-
-  const points = meetingMinutes.points || [];
-  const summaryHtml = points.length
-    ? `<div class="minutes-text">${points.map((p, i) => `<p>${escapeHtml(`${i + 1}、${stripLeadingNumber(p)}`)}</p>`).join('')}</div>`
-    : '<p class="note">暂无。</p>';
-
-  const todos = meetingMinutes.todos || [];
-  const todosHtml = todos.length
-    ? `<div class="minutes-text">${todos
-        .map((t, i) => `<p>${escapeHtml(`${i + 1}、${stripLeadingNumber(formatTodoPoint(t))}`)}</p>`)
-        .join('')}</div>`
-    : '<p class="note">这次会没有明确的待办。</p>';
 
   const readLabel = readMinutes ? ` · 约 ${readMinutes} 分钟阅读` : '';
   const subLine = subtitle || meta.meetingDate || '';
@@ -266,15 +283,6 @@ function buildScenarioHtml(data, meta) {
 
     <nav class="nav" aria-label="章节">${navLinks}</nav>
     ${sectionHtml}
-
-    <section id="minutes">
-      <header>会议纪要</header>
-      <div class="bd">
-        ${summaryHtml}
-        <h4 class="minutes-sub">待办</h4>
-        ${todosHtml}
-      </div>
-    </section>
   </div>
   <script>
     document.querySelectorAll('.tabs-wrap').forEach(function(wrap) {
@@ -296,6 +304,7 @@ function buildScenarioHtml(data, meta) {
 
 module.exports = {
   buildScenarioHtml,
+  buildMinutesMarkdown,
   escapeHtml,
   renderBlock,
   renderSectionBody,

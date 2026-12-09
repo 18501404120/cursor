@@ -495,6 +495,19 @@ def _live_stamp_matches(head_sha: str) -> tuple[bool, str]:
     return ok, text.strip()
 
 
+# 只限制会走网络的命令。status、rev-parse 这类本地命令保持不限时，
+# 避免一次磁盘卡顿被误判成同步失败。
+_NETWORK_GIT_COMMANDS = {"fetch", "pull", "push", "ls-remote", "clone"}
+_NETWORK_GIT_TIMEOUT_SECONDS = 60
+
+
+def _git_timeout(args: list[str]) -> int | None:
+    command = next((arg for arg in args if not arg.startswith("-")), "")
+    if command in _NETWORK_GIT_COMMANDS:
+        return _NETWORK_GIT_TIMEOUT_SECONDS
+    return None
+
+
 def _run_git(
     args: list[str],
     cwd: Path,
@@ -510,13 +523,22 @@ def _run_git(
     if global_config:
         for item in global_config:
             prefix.extend(["-c", item])
-    proc = subprocess.run(
-        ["git", *prefix, *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        env=proc_env,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *prefix, *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=proc_env,
+            timeout=_git_timeout(args),
+        )
+    except subprocess.TimeoutExpired as exc:
+        command = " ".join(args)
+        raise GitSyncError(
+            f"git {command} 超过 {_NETWORK_GIT_TIMEOUT_SECONDS} 秒未返回，已中止",
+            details=(exc.stderr or "") if isinstance(exc.stderr, str) else "",
+            code="timeout",
+        ) from exc
     result = GitCommandResult(proc.returncode, proc.stdout, proc.stderr)
     if check and not result.ok:
         detail = result.text or f"git {' '.join(args)} failed"

@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { chatCompletion, extractJson } = require('./llm');
 const { formatDateParts, sanitizeFilename, resolveUniqueSessionDir } = require('./paths');
-const { buildScenarioHtml } = require('./scenario-meeting-template');
+const { buildScenarioHtml, buildMinutesMarkdown } = require('./scenario-meeting-template');
 
 const FACT_EXTRACTION_PROMPT = `你是 ERP/管报领域会议记录分析助手。从转写原文中提取**全部可核实事实**，输出 JSON（不要 markdown）。
 
@@ -42,7 +42,8 @@ const SCENARIO_PROMPT = `你是 ERP 产品「场景梳理」助手。根据【�
 - meetingTopic **禁止**仅为「会议」「会议梳理」，须为 4～24 字的具体业务主题
 - sections：至少 8 章，按会议内容选配 id（不可全空 items/blocks）
 - meetingMinutes：{ points: ["…"], todos: [{ task, owner, due }] }
-  - points：会议纪要正文，6～15 条。每条一句完整的话，语言直白，像对人讲清楚这场会定了什么、为什么这么定；不要公文腔，不要表格，不要小标题，条目本身不要带序号（序号由页面统一加「1、」）
+  - 纪要不进场景梳理页，由工具另存为同目录的「-会议纪要.md」，不要在 sections 里再写一章会议纪要
+  - points：会议纪要正文，6～15 条。每条一句完整的话，语言直白，像对人讲清楚这场会定了什么、为什么这么定；不要公文腔，不要表格，不要小标题，条目本身不要带序号（序号由纪要文件统一加「1、」）
   - todos：待办，每条含 task（做什么）、owner（谁，没有就空）、due（什么时候，没有就空）
 
 【sections 结构】
@@ -500,6 +501,7 @@ function computeRenamedPaths(monthPath, oldSessionDir, oldBaseName, meetingTopic
     newTxtPath: path.join(newSessionDir, `${newBaseName}.txt`),
     newM4aPath: path.join(newSessionDir, `${newBaseName}.m4a`),
     htmlPath: path.join(newSessionDir, `${newBaseName}.html`),
+    newMinutesPath: path.join(newSessionDir, `${newBaseName}-会议纪要.md`),
     oldSessionDir,
     oldBaseName,
   };
@@ -525,6 +527,15 @@ function renameSessionFiles(renamed) {
         fs.unlinkSync(oldHtml);
       } else {
         fs.renameSync(oldHtml, newHtml);
+      }
+    }
+    const oldMinutes = path.join(newSessionDir, `${oldBaseName}-会议纪要.md`);
+    const newMinutes = path.join(newSessionDir, `${newBaseName}-会议纪要.md`);
+    if (fs.existsSync(oldMinutes) && oldMinutes !== newMinutes) {
+      if (fs.existsSync(newMinutes)) {
+        fs.unlinkSync(oldMinutes);
+      } else {
+        fs.renameSync(oldMinutes, newMinutes);
       }
     }
   }
@@ -659,17 +670,21 @@ async function generateScenarioFromTranscript(config, options) {
   if (onProgress) onProgress({ phase: 'scenario', message: '渲染场景梳理页…' });
 
   const meetingDate = startedAt ? formatDateParts(startedAt).datePrefix : '';
-  const html = buildScenarioHtml(analysis, {
+  const renderMeta = {
     generatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
     durationLabel: durationMs ? `${Math.round(durationMs / 60000)} 分钟` : '',
     meetingDate,
-  });
+  };
+  const html = buildScenarioHtml(analysis, renderMeta);
+  const minutes = buildMinutesMarkdown(analysis, renderMeta);
 
   let filePaths;
   let htmlPath;
+  let minutesPath;
 
   if (htmlOnly) {
     htmlPath = path.join(paths.sessionDir, `${paths.baseName}.html`);
+    minutesPath = path.join(paths.sessionDir, `${paths.baseName}-会议纪要.md`);
     filePaths = {
       sessionDir: paths.sessionDir,
       baseName: paths.baseName,
@@ -677,6 +692,7 @@ async function generateScenarioFromTranscript(config, options) {
       m4aPath: paths.m4aPath,
     };
     fs.writeFileSync(htmlPath, html, 'utf8');
+    fs.writeFileSync(minutesPath, minutes, 'utf8');
   } else {
     const renamed = computeRenamedPaths(
       path.dirname(paths.sessionDir),
@@ -688,13 +704,16 @@ async function generateScenarioFromTranscript(config, options) {
     htmlPath = path.join(paths.sessionDir, `${renamed.newBaseName}.html`);
     filePaths = renameSessionFiles(renamed);
     htmlPath = path.join(filePaths.sessionDir, `${filePaths.baseName}.html`);
+    minutesPath = path.join(filePaths.sessionDir, `${filePaths.baseName}-会议纪要.md`);
     fs.writeFileSync(htmlPath, html, 'utf8');
+    fs.writeFileSync(minutesPath, minutes, 'utf8');
   }
 
   return {
     skipped: false,
     meetingTopic: analysis.meetingTopic,
     htmlPath,
+    minutesPath,
     ...filePaths,
     openCount: countOpenItems(analysis.sections),
     todoCount: (analysis.meetingMinutes?.todos || []).length,
