@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>需求排期工作台</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#15273b;font:15px/1.55 system-ui,sans-serif}header{background:#15273b;color:white;padding:16px max(20px,calc((100% - 1250px)/2));display:flex;align-items:center;gap:16px;justify-content:space-between}header strong{white-space:nowrap;font-size:18px}main{max-width:1290px;margin:auto;padding:24px 20px}h1{margin:0 0 4px;font-size:30px}h2{margin:0 0 12px;font-size:20px}p{margin:6px 0 14px}small,.muted{color:#526578}.panel{background:#fff;border:1px solid #dce5ee;border-radius:14px;padding:18px;margin:15px 0}.login{max-width:460px;margin:35px auto}.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.spread{justify-content:space-between}.notice{padding:10px 14px;background:#edf6ff;border-radius:9px}.error{color:#9a281a;background:#fff2ef;padding:9px;border-radius:7px}.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left}td,th{padding:10px;border-bottom:1px solid #e4ebf2;vertical-align:top}th{background:#f6f8fb;font-size:13px;white-space:nowrap}td{min-width:90px;overflow-wrap:anywhere}td:first-child,th:first-child{min-width:35px}button,input,select{font:inherit;border:1px solid #becddd;border-radius:7px;padding:7px 10px;background:#fff;color:inherit}button{cursor:pointer}button:hover:not(:disabled){border-color:#185cb6}button:disabled{opacity:.55;cursor:not-allowed}.primary{background:#195bb3;color:white;border-color:#195bb3}a{color:#1558a4}header button{color:#15273b}.pill{display:inline-block;background:#e8f0fb;padding:2px 9px;border-radius:40px;font-size:13px;white-space:nowrap}.task{margin-bottom:5px;white-space:nowrap}.task button{padding:1px 5px;font-size:12px;margin-left:4px}label.block{display:block;margin:10px 0}label.block input{display:block;width:100%}dialog{width:min(850px,94vw);max-height:85vh;border:1px solid #cbd9e7;border-radius:14px;padding:22px;color:#15273b}dialog::backdrop{background:#12233788}details{margin:12px 0}summary{cursor:pointer}#message:empty{display:none}
+header{padding-inline:16px}main{width:100%;max-width:none;padding:18px 12px}
+.demand-grid{max-height:max(240px,calc(100vh - 225px));overflow:auto;border:1px solid #e4ebf2;border-radius:8px}
+.demand-grid table{width:max-content;min-width:100%;border-collapse:separate;border-spacing:0}
+.demand-grid th{position:sticky;top:0;z-index:1;box-shadow:inset 0 -1px #dce5ee}
+.demand-grid td,.demand-grid th{padding:7px 10px;vertical-align:middle}
+.demand-grid.selectable th:first-child,.demand-grid.selectable td:first-child{width:38px;min-width:38px}
+.cell-text{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;max-width:240px;max-height:2.8em;line-height:1.4;white-space:pre-line}
+.cell-title{width:240px}.cell-link{white-space:nowrap}
+.filter-panel{margin:12px 0;border:1px solid #e4ebf2;border-radius:8px;padding:8px 12px;background:#f8fafc}
+.filter-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px;margin-top:10px}
+.filter-field{display:grid;align-content:start;gap:4px;min-width:0;font-size:13px}
+.filter-field input,.filter-field select{width:100%;min-width:0}.date-fields{margin-top:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr))}.date-range{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.date-bound{display:grid;gap:3px;color:#526578}.date-range input{padding-inline:6px}@media(max-width:380px){.date-range{grid-template-columns:1fr}}
+</style></head><body><header><strong>需求排期工作台</strong><div id="identity" class="flex"></div></header><main><div id="message" role="status" aria-live="polite"></div><div id="view"></div></main><dialog id="dialog"></dialog><script>
+'use strict';
+const byId=id=>document.getElementById(id), view=byId('view'), modal=byId('dialog');
+const roles={backend:'后端',frontend:'前端',qa:'测试'}, keys=Object.keys(roles);
+const demandColumns=['需求标题','需求状态','需求类型','优先级','需求提出人','后端负责人','前端负责人','测试负责人','项目平台任务链接-后端','产品经理','开发评审结果','同步项目平台操作','期望上线时间','预计上线时间','后端预计提测日期','前端预计提测日期','测试预计完成日期'];
+const dateColumns=new Set(demandColumns.slice(12));
+const filters=new Map();
+let session, data, selected=new Set(), filtersOpen=false;
+const batch=new URLSearchParams(location.search).get('batch');
+function make(tag,text='',cls=''){const el=document.createElement(tag);el.textContent=text;el.className=cls;return el;}
+function append(parent,...children){parent.append(...children);return parent;}
+function button(text,fn,cls=''){const el=make('button',text,cls);el.type='button';el.addEventListener('click',()=>act(fn));return el;}
+function feedback(text='',error=false){const el=byId('message');el.className=error?'error':'notice';el.textContent=text;}
+async function act(fn){try{await fn();}catch(err){if(modal.open){modal.querySelector('[role=alert]')?.remove();const p=make('p',err.message,'error');p.setAttribute('role','alert');modal.append(p);}else feedback(err.message,true);}}
+async function api(path,body){const opts=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};const res=await fetch('/api/'+path,opts);const result=await res.json();if(!res.ok)throw new Error(result.error||'请求失败');return result;}
+function link(text,url){const a=make('a',text);a.href=url;a.target='_blank';a.rel='noopener noreferrer';return a;}
+function title(r){if(r.link_state==='linked'&&r.url?.startsWith('https://')) return link(r.name,r.url);const text=make('span',r.name);if(r.link_state==='missing')append(text,make('small','（原链接未获取）'));return text;}
+function demandCell(r,c){
+  const value=r.values[c.id]||'';
+  if(c.name==='项目平台任务链接-后端'&&/^https:\/\/[^\s]+$/i.test(value)){
+    const a=link('打开后端任务',value);a.className='cell-link';a.title=value;return a;
+  }
+  const contents=c.id===data.name_field?title(r):value||'—';
+  const cell=append(make('div','','cell-text'+(c.id===data.name_field?' cell-title':'')),contents);
+  if(value)cell.title=value;
+  return cell;
+}
+function heading(main,sub){return append(make('div'),make('h1',main),make('p',sub,'muted'));}
+function dropdown(entries,value,label){const el=make('select');el.setAttribute('aria-label',label);entries.forEach(([v,name])=>{el.add(new Option(name,v));});el.value=value;return el;}
+function person(id){return data.people.find(p=>p.id===id)?.name||id;}
+function show(...elements){modal.replaceChildren(...elements);if(!modal.open)modal.showModal();}
+const close=()=>button('关闭',()=>modal.close());
+function table(cols){const tr=append(make('tr'),...cols.map(x=>append(make('th'),x)));return append(make('table'),append(make('thead'),tr),make('tbody'));}
+function cells(body,...values){return append(body,append(make('tr'),...values.map(v=>append(make('td'),v))));}
+function login(){const form=make('form','', 'panel login');const id=make('input'), pw=make('input'), submit=make('button','登录','primary');id.autocomplete='username';id.required=true;pw.type='password';pw.autocomplete='current-password';pw.required=true;
+append(form,make('h2',batch?'登录后填写排期':'登录工作台'),append(make('label','账号','block'),id),append(make('label','密码','block'),pw),submit);
+if(session.demo)append(form,make('p','演示账号 · 安排人 admin / admin-demo；研发 dev / dev-demo；测试 qa / qa-demo','muted'));
+form.onsubmit=e=>{e.preventDefault();act(async()=>{submit.disabled=true;try{session=await api('login',{id:id.value,password:pw.value});feedback();await render();}finally{submit.disabled=false;}});};append(view,form);}
+async function load(){data=await api('list');selected=new Set([...selected].filter(id=>data.records.some(r=>r.id===id)));}
+function scheduling(r){const block=make('div');for(const role of keys){const t=r.tasks[role];if(!t)continue;const line=make('div',roles[role]+'：'+t.state+(t.owner?' · '+person(t.owner):'')+(t.date?' · '+t.date:''),'task');if(t.notification)append(line,make('small',' · '+t.notification));if(t.history?.length)append(line,button('历史',()=>show(make('h2',roles[role]+'排期历史'),...t.history.map(h=>make('p',h.at+' · '+person(h.actor)+' · '+h.action+(h.date?' · '+h.date:''))),close())));append(block,line);}if(!block.children.length)block.textContent='—';return block;}
+function filterValue(r,c){return String(r.values[c.id]??'').trim();}
+function dateKey(value){const m=value.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?=\s|T|$)/);return m?[m[1],m[2].padStart(2,'0'),m[3].padStart(2,'0')].join('-'):'';}
+function matchesFilter(r,c){
+  const rule=filters.get(c.id);
+  if(rule===undefined)return true;
+  const value=filterValue(r,c);
+  if(dateColumns.has(c.name)){
+    if(!rule.from&&!rule.to)return true;
+    const day=dateKey(value);
+    return !!day&&(!rule.from||day>=rule.from)&&(!rule.to||day<=rule.to);
+  }
+  if(c.name==='需求标题'||c.name==='项目平台任务链接-后端')return value.toLowerCase().includes(rule.toLowerCase().trim());
+  return value===rule;
+}
+function admin(){view.replaceChildren();
+const columns=demandColumns.map(name=>data.columns.find(c=>c.name===name)||(name==='需求标题'&&data.columns.find(c=>c.id===data.name_field))).filter(Boolean).map(c=>c.id===data.name_field?{...c,name:'需求标题'}:c);
+const canDispatch=data.live||data.demo;
+if(data.stale)append(view,make('p','快照未载入或已过期，已暂停派单。可点击刷新重新读取。','error'));
+const panel=make('section','','panel');
+const toolbar=append(make('div','','flex'),button('清空筛选',()=>{filters.clear();admin();}),button(data.demo?'同步演示数据':'同步本地快照',async()=>{try{await api('sync',{});await load();admin();feedback(data.demo?'演示数据已同步。':'本地快照已同步。');}catch(e){await load();admin();throw e;}}));
+const filterPanel=make('details','','filter-panel'), fields=make('div','','filter-fields'), dateFields=make('div','','filter-fields date-fields');
+filterPanel.open=filtersOpen;
+filterPanel.ontoggle=()=>{filtersOpen=filterPanel.open;};
+append(filterPanel,make('summary','筛选条件'),fields,dateFields);
+for(const c of columns){
+  if(dateColumns.has(c.name)){
+    const group=make('div','','filter-field'), range=make('div','','date-range');
+    const from=make('input'), to=make('input');
+    for(const [input,label] of [[from,'开始日期'],[to,'结束日期']]){input.type='date';input.setAttribute('aria-label',c.name+' '+label);append(range,append(make('label',label,'date-bound'),input));}
+    const rule=filters.get(c.id)||{};from.value=rule.from||'';to.value=rule.to||'';
+    const dateError=make('small','开始日期不能晚于结束日期','error');dateError.hidden=true;dateError.setAttribute('role','alert');
+    from.onchange=to.onchange=()=>{
+      dateError.hidden=!(from.value&&to.value&&from.value>to.value);
+      if(!dateError.hidden)return;
+      if(from.value||to.value)filters.set(c.id,{from:from.value,to:to.value});else filters.delete(c.id);
+      rows();
+    };
+    append(dateFields,append(group,make('span',c.name),range,dateError));
+  }else if(c.name==='需求标题'||c.name==='项目平台任务链接-后端'){
+    const input=make('input');input.type='search';input.placeholder=c.name==='需求标题'?'输入标题关键词':'输入链接或任务编号';input.value=filters.get(c.id)||'';
+    input.oninput=()=>{if(input.value.trim())filters.set(c.id,input.value);else filters.delete(c.id);rows();};
+    append(fields,append(make('label',c.name,'filter-field'),input));
+  }else{
+    const values=[...new Set(data.records.map(r=>filterValue(r,c)))].sort((a,b)=>a.localeCompare(b,'zh-CN'));
+    const options=[['all','全部'],...values.map(v=>['value:'+v,v||'（空白）'])];
+    const current=filters.has(c.id)?'value:'+filters.get(c.id):'all';
+    const select=dropdown(options,options.some(([key])=>key===current)?current:'all',c.name);
+    if(select.value==='all')filters.delete(c.id);
+    select.onchange=()=>{if(select.value==='all')filters.delete(c.id);else filters.set(c.id,select.value.slice(6));rows();};
+    append(fields,append(make('label',c.name,'filter-field'),select));
+  }
+}
+const grid=make('div','','scroll demand-grid'), pick=button('批量发起排期',()=>preview([...selected]),'primary');const summary=make('span','','muted');
+grid.classList.toggle('selectable',canDispatch);
+grid.tabIndex=0;grid.setAttribute('role','region');grid.setAttribute('aria-label','需求数据表，可横向和纵向滚动');
+append(panel,append(make('div','','flex spread'),make('h2','需求列表'),toolbar),filterPanel,append(make('p','','flex'),...(canDispatch?[pick]:[]),summary,...(canDispatch?[]:[make('small','只读快照 · 暂不能从工作台发送钉钉通知')])),grid);append(view,panel);
+function rows(){const usable=canDispatch&&!data.stale;const list=data.records.filter(r=>columns.every(c=>matchesFilter(r,c)));const all=make('input');all.type='checkbox';all.setAttribute('aria-label','选择当前筛选结果');all.disabled=!usable||!list.length;
+const t=table([...(canDispatch?[all]:[]),...columns.map(c=>c.name),...(canDispatch?['排期进度','角色排期','操作']:[])]);grid.replaceChildren(t);const b=t.tBodies[0];
+const syncCount=()=>{pick.disabled=!usable||!selected.size;summary.textContent='显示 '+list.length+' / '+data.records.length+' 条'+(canDispatch?' · 已选 '+selected.size+' 条':'');all.checked=!!list.length&&list.every(r=>selected.has(r.id));all.indeterminate=!all.checked&&list.some(r=>selected.has(r.id));};
+all.onchange=()=>{for(const r of list)all.checked?selected.add(r.id):selected.delete(r.id);rows();};
+for(const r of list){const check=make('input');check.type='checkbox';check.checked=selected.has(r.id);check.disabled=!usable;check.setAttribute('aria-label','选择 '+r.name);check.onchange=()=>{check.checked?selected.add(r.id):selected.delete(r.id);syncCount();};
+const send=button('发起排期',()=>preview([r.id]));send.disabled=!usable;
+cells(b,...(canDispatch?[check]:[]),...columns.map(c=>demandCell(r,c)),...(canDispatch?[append(make('div'),make('span',r.status,'pill'),r.finish?make('div',r.finish):'',r.warning?make('small','测试完成日早于研发，请核对'):''),scheduling(r),send]:[]));}
+if(!list.length)append(grid,make('p','没有符合条件的需求。','muted'));syncCount();}
+rows();
+if(data.live||data.demo){const notices=append(make('section','','panel'),make('h2',data.live?'钉钉通知':'演示通知'),make('p',data.live?'已发送表示钉钉接口已受理，不代表已读。待核对的通知不会自动重发。':'模拟消息按负责人合并。切换至对应负责人账号可体验填写。','muted'));if(!data.notices.length)append(notices,make('p','暂无通知。','muted'));
+if(data.live)append(notices,button('刷新发送状态',async()=>{await load();admin();}));
+for(const n of data.notices){const line=append(make('p','','flex'),make('span',person(n.owner)+' · '+n.count+' 项 · '+n.status));if(data.demo){const open=make('a','打开填写入口');open.href=n.url;append(line,open);}if(data.live&&n.status==='发送失败'&&!data.stale)append(line,button('重试',async()=>{await api('retry',{id:n.id});await load();admin();feedback('已提交重试，请刷新发送状态。');}));append(notices,line);}append(view,notices);}
+}
+async function preview(ids){const p=await api('preview',{ids});const matches=make('ul');
+for(const r of p.recipients){const items=make('ul');r.items.forEach(i=>append(items,make('li',i)));append(matches,append(make('li',r.name+' · '+r.items.length+' 项'),items));}
+const issues=make('ul');p.issues.forEach(i=>append(issues,make('li',i)));
+const send=button(data.live?'确认发送钉钉消息':'确认发起（演示）',async()=>{send.disabled=true;try{const out=await api('dispatch',{ids,confirmation:p.confirmation});modal.close();selected.clear();await load();admin();feedback(data.live?'已提交 '+out.created+' 个角色任务，请查看发送状态。':'已发起 '+out.created+' 个演示任务，未发送真实钉钉消息。');}catch(e){modal.close();await load();admin();throw e;}},'primary');send.disabled=!p.valid;
+show(make('h2','确认发起排期'),make('p','负责人直接取自源视图，不在此处修改。'),make('p',p.records+' 条需求 · '+p.valid+' 个角色任务 · '+p.recipients.length+' 位负责人'),matches,p.issues.length?make('p','以下项目会跳过：','muted'):'',issues,append(make('div','','flex'),close(),send));}
+async function mine(){const result=await api('mine'+(batch?'?batch='+encodeURIComponent(batch):''));view.replaceChildren();append(view,heading(batch?'本批次排期':'我的排期','只需提交本人负责角色的计划完成日。'),batch?link('查看我的全部任务','/'):make('span',session.live?'内网填写页':'演示填写页','pill'));
+if(!result.tasks.length)append(view,make('p','当前没有可查看的排期任务。','panel'));
+for(const task of result.tasks){const form=make('form','','panel'), date=make('input');date.type='date';date.min=result.today;date.value=task.date||'';date.required=true;const save=make('button',task.date?'更新完成日':'提交完成日','primary');const label=append(make('label','计划完成日 '),date);append(form,append(make('div','','flex'),append(make('h2'),title(task)),make('span',roles[task.role],'pill')),make('p',task.summary||'','muted'),append(make('div','','flex'),label,save,make('span',task.date?'已填写':'待填','pill')));
+form.onsubmit=e=>{e.preventDefault();act(async()=>{save.disabled=true;try{await api('date',{id:task.id,date:date.value});await mine();feedback('计划完成日已保存。');}finally{save.disabled=false;}});};append(view,form);}}
+async function render(){view.replaceChildren();const ident=byId('identity');ident.replaceChildren();if(!session.user){login();return;}
+append(ident,make('span',session.user.name));if(!session.live)append(ident,button('退出登录',async()=>{await api('logout',{});selected.clear();session=await api('session');feedback();await render();}));if(session.user.admin&&!(session.live&&batch)){await load();admin();}else await mine();}
+act(async()=>{session=await api('session');await render();});
+</script></body></html>

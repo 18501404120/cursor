@@ -206,7 +206,7 @@ await page.waitForSelector('.alert');
 
 ## 视觉回归测试要点
 
-详细的视觉回归策略参见 Agent 定义（`ui-testing.agent.md`），以下是核心要点：
+详细的视觉回归策略参见 [Agent 定义](../../agents/ui-testing.agent.md)，以下是核心要点：
 
 ### 截图粒度
 
@@ -246,7 +246,7 @@ await expect(page).toHaveScreenshot('static.png', { animations: 'disabled' });
 
 ## 无障碍测试要点
 
-详细的无障碍策略参见 Agent 定义（`ui-testing.agent.md`），以下是核心要点：
+详细的无障碍策略参见 [Agent 定义](../../agents/ui-testing.agent.md)，以下是核心要点：
 
 ### 依赖
 

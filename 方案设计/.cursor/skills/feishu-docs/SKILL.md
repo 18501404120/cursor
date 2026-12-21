@@ -9,6 +9,12 @@ description: "通过飞书远程 MCP 服务查询和操作飞书云文档。支�
 
 ## 前置配置
 
+在运行下文的脚本示例前，将 `FEISHU_DOCS_SKILL_DIR` 设为当前 `SKILL.md` 所在目录（`.cursor/skills/feishu-docs`）的绝对路径。在本工作区根目录可运行：
+
+```bash
+FEISHU_DOCS_SKILL_DIR="$PWD/本地/方案设计/.cursor/skills/feishu-docs"
+```
+
 ### 环境变量
 
 使用前必须设置认证凭证（二选一）：
@@ -43,7 +49,7 @@ export FEISHU_APP_SECRET="xxxxxxxx"       # 应用 App Secret
 **执行认证：**
 
 ```bash
-~/.claude/skills/feishu-docs/scripts/feishu-oauth.sh
+"$FEISHU_DOCS_SKILL_DIR/scripts/feishu-oauth.sh"
 ```
 
 脚本会自动：
@@ -57,10 +63,10 @@ export FEISHU_APP_SECRET="xxxxxxxx"       # 应用 App Secret
 
 ```bash
 # 自定义端口
-~/.claude/skills/feishu-docs/scripts/feishu-oauth.sh --port 9090
+"$FEISHU_DOCS_SKILL_DIR/scripts/feishu-oauth.sh" --port 9090
 
 # 自定义权限范围
-~/.claude/skills/feishu-docs/scripts/feishu-oauth.sh --scope "offline_access docx:document:readonly"
+"$FEISHU_DOCS_SKILL_DIR/scripts/feishu-oauth.sh" --scope "offline_access docx:document:readonly"
 ```
 
 **认证成功后设置环境变量：**
@@ -92,7 +98,7 @@ export FEISHU_MCP_UAT=$(cat ~/.feishu_mcp_token)
 ### Shell 脚本
 
 ```bash
-SCRIPT="$HOME/.claude/skills/feishu-docs/scripts/feishu-mcp.sh"
+SCRIPT="$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.sh"
 ```
 
 ### Python 脚本（推荐）
@@ -100,7 +106,7 @@ SCRIPT="$HOME/.claude/skills/feishu-docs/scripts/feishu-mcp.sh"
 > ✅ **推荐用于创建/更新文档**：Python 的 `json.dumps()` 能可靠处理 Markdown 中的换行、引号、反引号等特殊字符，避免 Shell JSON 转义问题。
 
 ```bash
-PY_SCRIPT="$HOME/.claude/skills/feishu-docs/scripts/feishu-mcp.py"
+PY_SCRIPT="$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.py"
 ```
 
 **基本用法：**
@@ -435,13 +441,13 @@ for i, chunk in enumerate(chunks):
 export FEISHU_MCP_UAT="u-your-token-here"
 
 # 2. 初始化连接
-~/.claude/skills/feishu-docs/scripts/feishu-mcp.sh initialize
+"$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.sh" initialize
 
 # 3. 搜索文档
-~/.claude/skills/feishu-docs/scripts/feishu-mcp.sh tools/call search-doc '{"query": "编码规范"}'
+"$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.sh" tools/call search-doc '{"query": "编码规范"}'
 
 # 4. 读取文档
-~/.claude/skills/feishu-docs/scripts/feishu-mcp.sh tools/call fetch-doc '{"doc_id": "xxxxxx"}'
+"$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.sh" tools/call fetch-doc '{"doc_id": "xxxxxx"}'
 ```
 
 ### Python 脚本（推荐用于文档创建/更新）
@@ -451,14 +457,14 @@ export FEISHU_MCP_UAT="u-your-token-here"
 export FEISHU_MCP_UAT="u-your-token-here"
 
 # 2. 初始化连接
-python3 ~/.claude/skills/feishu-docs/scripts/feishu-mcp.py initialize
+python3 "$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.py" initialize
 
 # 3. 搜索文档
-python3 ~/.claude/skills/feishu-docs/scripts/feishu-mcp.py tools/call search-doc '{"query": "编码规范"}'
+python3 "$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.py" tools/call search-doc '{"query": "编码规范"}'
 
 # 4. 上传本地 Markdown 文件
-python3 ~/.claude/skills/feishu-docs/scripts/feishu-mcp.py tools/call create-doc --content-file docs/prd.md '{"title": "PRD 文档"}'
+python3 "$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.py" tools/call create-doc --content-file docs/prd.md '{"title": "PRD 文档"}'
 
 # 5. 长文档批量上传（自动分批）
-python3 ~/.claude/skills/feishu-docs/scripts/feishu-mcp.py tools/call create-doc --batch-file docs/long-doc.md --title "长文档"
+python3 "$FEISHU_DOCS_SKILL_DIR/scripts/feishu-mcp.py" tools/call create-doc --batch-file docs/long-doc.md --title "长文档"
 ```

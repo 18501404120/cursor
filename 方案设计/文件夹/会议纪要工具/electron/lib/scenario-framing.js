@@ -293,6 +293,70 @@ function isGenericTopicName(name) {
   return /^会议(-\d+)?$/.test(t);
 }
 
+function tidyTopicPhrase(raw) {
+  return String(raw || '')
+    .replace(/[，,].*$/, '')
+    .replace(/的一个/g, '')
+    .replace(/的/g, '')
+    .replace(/^(嗯|啊|呃|那|就是|然后)+/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+/** LLM 失败时从开场白取主题，避免文件夹停在「会议」 */
+function topicFromTranscript(transcript) {
+  const blob = String(transcript || '')
+    .split(/\n+/)
+    .map((line) =>
+      line
+        .replace(/^\d{2}:\d{2}\s*/, '')
+        .replace(/^\[说话人.\]\s*/, '')
+        .trim()
+    )
+    .filter((line) => line && !/^(#|会议开始|时长：|说话人数)/.test(line))
+    .slice(0, 80)
+    .join('');
+
+  const matched = blob.match(
+    /(?:这个是|今天(?:主要)?(?:讨论|对齐|过)(?:一下)?|我们(?:来|先)?(?:讨论|对齐))([^。！？\n]{4,36})/
+  );
+  if (!matched) return '';
+
+  const topic = sanitizeFilename(tidyTopicPhrase(matched[1])).slice(0, 24);
+  const cjk = (topic.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (!topic || cjk < 4 || isGenericTopicName(topic)) return '';
+  return topic;
+}
+
+function retargetGenericTopic(data, nextTopic) {
+  const prev = data.meetingTopic;
+  const swapExact = (value) => (value === prev ? nextTopic : value);
+  const swapSuffix = (value) => {
+    const text = String(value || '');
+    const mark = `：${prev}`;
+    return text.endsWith(mark) ? `${text.slice(0, -mark.length)}：${nextTopic}` : text;
+  };
+
+  data.meetingTopic = nextTopic;
+  if (!prev || prev === nextTopic || !isGenericTopicName(prev)) return data;
+
+  data.hero = swapSuffix(data.hero);
+  if (data.meetingMinutes?.points) {
+    data.meetingMinutes.points = data.meetingMinutes.points.map(swapSuffix);
+  }
+  for (const section of data.sections || []) {
+    section.lead = swapExact(section.lead);
+    for (const block of section.blocks || []) {
+      if (!Array.isArray(block.items)) continue;
+      block.items = block.items.map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        return { ...item, title: swapExact(item.title), body: swapExact(item.body) };
+      });
+    }
+  }
+  return data;
+}
+
 function applyTopicHint(data, topicHint) {
   if (isGenericTopicName(topicHint)) return data;
   const fromFolder = topicFromFolderName(topicHint);
@@ -312,8 +376,8 @@ function applyTopicHint(data, topicHint) {
   return data;
 }
 
-/** LLM 主题仍为占位时，从事实清单或 hero 提炼可用文件夹名 */
-function refineMeetingTopic(data, facts) {
+/** LLM 主题仍为占位时，从事实清单、hero 或转写开场白提炼可用文件夹名 */
+function refineMeetingTopic(data, facts, transcript) {
   if (!isGenericTopicName(data.meetingTopic)) return data;
 
   const factTopic = facts?.meetingTopic;
@@ -333,9 +397,14 @@ function refineMeetingTopic(data, facts) {
   if (isGenericTopicName(data.meetingTopic)) {
     const bg = (data.sections || []).find((s) => s.id === 'bg');
     const lead = bg?.lead || bg?.intro || '';
-    if (lead.length >= 6) {
+    if (lead.length >= 6 && !isGenericTopicName(lead)) {
       data.meetingTopic = sanitizeFilename(lead.split(/[，,。；;]/)[0].slice(0, 36)) || data.meetingTopic;
     }
+  }
+
+  if (isGenericTopicName(data.meetingTopic)) {
+    const fromTranscript = topicFromTranscript(transcript);
+    if (fromTranscript) retargetGenericTopic(data, fromTranscript);
   }
 
   return data;
@@ -645,7 +714,7 @@ async function analyzeTranscript(config, transcript, onProgress, topicHint) {
   }
 
   applyTopicHint(data, topicHint);
-  refineMeetingTopic(data, facts);
+  refineMeetingTopic(data, facts, transcript);
 
   if (!data.meetingTopic) {
     data.meetingTopic = sanitizeFilename(topicFromFolderName(topicHint) || '会议梳理') || '会议梳理';
