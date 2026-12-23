@@ -44,6 +44,7 @@
     tabGit: $("tabGit"),
     gitTableBody: $("gitTableBody"),
     gitBusyBadge: $("gitBusyBadge"),
+    btnPullAll: $("btnPullAll"),
     btnPushAllMain: $("btnPushAllMain"),
     btnRefreshGit: $("btnRefreshGit"),
     gitLogView: $("gitLogView"),
@@ -585,6 +586,7 @@
 
   function updateGitBusyBadge(op = {}) {
     const busy = Boolean(op.busy || gitBusy || gitBatch);
+    els.btnPullAll.disabled = busy;
     if (els.btnPushAllMain) els.btnPushAllMain.disabled = busy;
     if (busy) {
       const action = gitBatch ? gitBatchAction : op.busy_action;
@@ -793,7 +795,7 @@
         const links = actionsLinksPlain(data);
         alert(`解决预览失败：${data.message || "未知错误"}${links ? `\n\n${links}` : ""}`);
       }
-      await loadGitSystems();
+      if (manageBusy || action !== "pull") await loadGitSystems();
       return { ok, message: data.message || "完成" };
     } catch (err) {
       const detail = err.detail || {};
@@ -814,7 +816,7 @@
       if (action === "fix-preview") {
         alert(`解决预览失败：${msg}`);
       }
-      await loadGitSystems().catch(() => {});
+      if (manageBusy || action !== "pull") await loadGitSystems().catch(() => {});
       return { ok: false, message: msg };
     } finally {
       if (manageBusy) {
@@ -884,6 +886,47 @@
   els.tabBtnGit.addEventListener("click", () => switchTab("git"));
   els.btnRefreshGit.addEventListener("click", () => {
     loadGitSystems().catch((err) => appendGitLog(String(err.message || err), "error"));
+  });
+  els.btnPullAll.addEventListener("click", async () => {
+    if (gitBusy || gitBatch) return;
+    gitBatch = gitBusy = true;
+    gitBatchAction = "一键拉取";
+    gitBatchSystem = "读取仓库";
+    renderGitTable(gitSystemsCache, { busy: true });
+    try {
+      await loadGitSystems();
+      const groups = new Map();
+      for (const item of gitSystemsCache) {
+        if (!groups.has(item.repo)) groups.set(item.repo, []);
+        groups.get(item.repo).push(item.key);
+      }
+      if (!groups.size) return alert("没有可拉取的仓库");
+      const names = [...groups.keys()].join("、");
+      if (!window.confirm(`拉取 ${names} 的最新代码？\n包含全部前端子仓库，共用仓库只拉一次。失败后继续其他仓库，不执行推送。`)) return;
+      const failures = [];
+      let index = 0;
+      appendGitLog(`一键拉取开始：${names}`);
+      for (const [repo, keys] of groups) {
+        gitBatchSystem = `${++index}/${groups.size} · ${repo}`;
+        const result = await runGitAction("pull", keys[0], { manageBusy: false });
+        if (!result.ok) failures.push(`${repo}：${result.message}`);
+        if (keys.length > 1) {
+          const text = result.ok ? `${repo}：已同步 origin/main 到当前分支` : result.message;
+          for (const key of keys) gitRowResults[key] = { ok: result.ok, text: escapeHtml(text) };
+        }
+      }
+      const summary = `一键拉取结束：成功 ${groups.size - failures.length} 组，失败 ${failures.length} 组`;
+      appendGitLog(summary, failures.length ? "error" : "ok");
+      if (failures.length) alert([summary, ...failures].join("\n"));
+      await loadGitSystems().catch(err => appendGitLog(`刷新状态失败：${err.message}`, "error"));
+    } catch (err) {
+      appendGitLog(`一键拉取失败：${err.message}`, "error");
+      alert(`一键拉取失败：${err.message}`);
+    } finally {
+      gitBatch = gitBusy = false;
+      gitBatchAction = gitBatchSystem = "";
+      renderGitTable(gitSystemsCache, { busy: false });
+    }
   });
   els.btnPushAllMain.addEventListener("click", () => {
     runPushAllMain().catch((err) => {

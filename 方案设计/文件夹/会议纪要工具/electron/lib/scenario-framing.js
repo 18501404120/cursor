@@ -44,7 +44,8 @@ const SCENARIO_PROMPT = `你是 ERP 产品「场景梳理」助手。根据【�
 - meetingMinutes：{ points: ["…"], todos: [{ task, owner, due }] }
   - 纪要不进场景梳理页，由工具另存为同目录的「-会议纪要.md」，不要在 sections 里再写一章会议纪要
   - points：会议纪要正文，6～15 条。每条一句完整的话，语言直白，像对人讲清楚这场会定了什么、为什么这么定；不要公文腔，不要表格，不要小标题，条目本身不要带序号（序号由纪要文件统一加「1、」）
-  - todos：待办，每条含 task（做什么）、owner（谁，没有就空）、due（什么时候，没有就空）
+  - todos：待办，每条含 task（做什么）、owner（谁，没有就空）、due（什么时候，没有就空）；不把讨论建议当承诺，不根据会议定稿日期推断逐项截止。
+  - points 和 todos 均须输出数组。只有核对转写后确认确无对应内容才返回空数组，不能因篇幅省略字段。
 
 【sections 结构】
 { id, num, title, navTitle, header?, lead?, blocks[] }
@@ -80,26 +81,16 @@ const NESTED_SCENARIO_KEYS = ['场景梳理页', 'scenarioOverview', 'scenarioFr
 /** 会议纪要统一成「按点」：兼容模型偶发返回的段落格式 */
 function normalizeMeetingMinutes(data) {
   const mm = data.meetingMinutes;
-  if (!Array.isArray(mm.points)) mm.points = [];
-
-  if (!mm.points.length && Array.isArray(mm.summaryBlocks)) {
-    mm.summaryBlocks.forEach((b) => {
-      (b.paragraphs || []).forEach((p) => {
-        String(p)
-          .split(/\n+/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .forEach((s) => mm.points.push(s));
-      });
-    });
-  }
-  if (!mm.points.length && mm.summary) {
-    mm.points = String(mm.summary)
-      .split(/\n+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  if (!Array.isArray(mm.todos)) mm.todos = [];
+  const textLines = (value) => (typeof value === 'string' ? value.split(/\n+/) : [])
+    .map((line) => line.trim()).filter(Boolean);
+  const points = Array.isArray(mm.points) ? mm.points.flatMap(textLines) : textLines(mm.points);
+  const summaries = Array.isArray(mm.summaryBlocks) ? mm.summaryBlocks.flatMap((block) =>
+    Array.isArray(block?.paragraphs) ? block.paragraphs.flatMap(textLines) : textLines(block?.paragraphs)) : [];
+  const conclusions = points.length ? points : summaries.length ? summaries : textLines(mm.summary);
+  mm.points = conclusions.length ? conclusions : Array.isArray(mm.points) && !mm.points.length ? [] : null;
+  const todos = Array.isArray(mm.todos) ? mm.todos.filter((todo) =>
+    typeof todo === 'string' ? todo.trim() : typeof todo?.task === 'string' && todo.task.trim()) : [];
+  mm.todos = todos.length ? todos : Array.isArray(mm.todos) && !mm.todos.length ? [] : null;
 }
 
 function normalizeAnalysisData(raw) {
@@ -118,7 +109,7 @@ function normalizeAnalysisData(raw) {
   data.meetingTopic = sanitizeFilename(data.meetingTopic) || '会议梳理';
   if (!data.hero) data.hero = data.meetingTopic;
   if (!Array.isArray(data.sections)) data.sections = [];
-  if (!data.meetingMinutes) data.meetingMinutes = { points: [], todos: [] };
+  data.meetingMinutes = { ...data.meetingMinutes };
   normalizeMeetingMinutes(data);
 
   data.sections.forEach((sec, idx) => {
@@ -156,8 +147,9 @@ function blockHasContent(b) {
     const rows = b.table?.rows || b.rows || b.items;
     return Boolean(rows?.length);
   }
-  if (b.kind === 'swimlane' || b.kind === 'tabs' || b.kind === 'cards' || b.kind === 'pills') {
-    return Boolean(b.items?.length);
+  if (b.kind === 'swimlane') {
+    return Array.isArray(b.items) && b.items.some((lane) =>
+      (Array.isArray(lane?.steps) ? lane.steps.some((step) => String(step || '').trim()) : String(lane?.steps || lane?.body || '').trim()));
   }
   return Boolean(b.items?.length || b.text);
 }
@@ -258,8 +250,11 @@ function enrichFromFacts(data, facts) {
     open.blocks = [{ kind: 'list', items: facts.openQuestions }];
   }
 
-  if (!(data.meetingMinutes?.todos || []).length && facts.todos?.length) {
-    data.meetingMinutes.todos = facts.todos;
+  const roles = findSec('roles');
+  if (roles && sectionNeedsRepair(roles) && Array.isArray(facts.roles)) {
+    const items = facts.roles.filter((item) => item?.role && (item.duty || item.deliverable))
+      .map(({ role, duty, deliverable }) => ({ role, steps: [duty, deliverable].filter(Boolean) }));
+    if (items.length) roles.blocks = [...(roles.blocks || []).filter(blockHasContent), { kind: 'swimlane', items }];
   }
 
   return data;
@@ -340,7 +335,7 @@ function retargetGenericTopic(data, nextTopic) {
   data.meetingTopic = nextTopic;
   if (!prev || prev === nextTopic || !isGenericTopicName(prev)) return data;
 
-  data.hero = swapSuffix(data.hero);
+  data.hero = swapExact(swapSuffix(data.hero));
   if (data.meetingMinutes?.points) {
     data.meetingMinutes.points = data.meetingMinutes.points.map(swapSuffix);
   }
@@ -529,19 +524,11 @@ function buildFallbackAnalysis(facts, topicHint) {
 
   return {
     meetingTopic: topic,
-    hero: facts?.heroHint || `基于转写自动兜底生成：${topic}`,
+    hero: facts?.heroHint || topic,
     subtitle: '会议记录 · 场景梳理（兜底）',
     readMinutes: 8,
     sections,
-    meetingMinutes: {
-      points: [
-        `这场会讨论的是：${topic}`,
-        ...((facts?.decisions || []).length
-          ? (facts.decisions || []).slice(0, 8).map((d) => `已经定下来的：${d}`)
-          : ['这场会拍板的结论不多，建议回看转写原文核对。']),
-      ],
-      todos: Array.isArray(facts?.todos) ? facts.todos : [],
-    },
+    meetingMinutes: { points: facts?.decisions, todos: facts?.todos },
   };
 }
 
@@ -700,17 +687,39 @@ async function analyzeTranscript(config, transcript, onProgress, topicHint) {
     data = normalizeAnalysisData(buildFallbackAnalysis(facts, topicHint));
   }
 
-  const stillEmpty = data.sections.filter(sectionNeedsRepair);
-  if (stillEmpty.length) {
-    console.warn('[meeting-recorder] 补全后仍空章节:', stillEmpty.map((s) => s.id));
-  }
+  for (const section of data.sections) section.blocks = (section.blocks || []).filter(blockHasContent);
+  data.sections = data.sections.filter((section) => section.blocks.length && section.id !== 'minutes');
+  if (!data.sections.length) data.sections = buildFallbackAnalysis(facts, topicHint).sections;
 
   if (facts.meetingTopic && (!data.meetingTopic || data.meetingTopic === '会议梳理')) {
     data.meetingTopic = sanitizeFilename(facts.meetingTopic) || data.meetingTopic;
   }
   if (facts.heroHint && !data.heroHint) data.heroHint = facts.heroHint;
-  if (facts.todos?.length && !(data.meetingMinutes?.todos || []).length) {
-    data.meetingMinutes.todos = facts.todos;
+  const minutes = data.meetingMinutes;
+  const factMinutes = { points: facts.decisions, todos: facts.todos };
+  normalizeMeetingMinutes({ meetingMinutes: factMinutes });
+  for (const key of ['points', 'todos']) {
+    if (!minutes[key]?.length && factMinutes[key] !== null) minutes[key] = factMinutes[key];
+  }
+  const missing = ['points', 'todos'].filter((key) => !minutes[key]?.length && factMinutes[key] === null);
+  if (missing.length) {
+    if (onProgress) onProgress({ phase: 'scenario', message: '核对转写并补齐会议纪要…' });
+    let repaired = { points: null, todos: null };
+    try {
+      const response = await chatCompletion(config, [
+        { role: 'system', content: '仅根据逐字稿输出 JSON：{"meetingTopic":"具体业务主题，不用会议等占位名","points":["有依据的结论，区分已定和待确认"],"todos":[{"task":"明确提到的后续行动","owner":"","due":""}]}。不要生成场景章节。没有明确的负责人或期限就留空；核对原文后确无对应内容才返回空数组，两字段都必须返回。' },
+        { role: 'user', content: String(transcript || '').slice(0, 100000) },
+      ], { temperature: 0.2 });
+      repaired = extractJson(response) || {};
+      normalizeMeetingMinutes({ meetingMinutes: repaired });
+    } catch (err) {
+      console.warn('[meeting-recorder] 纪要补全失败，保留转写供核对:', err.message);
+    }
+    for (const key of missing) minutes[key] = repaired[key] ?? null;
+    if (isGenericTopicName(data.meetingTopic) && typeof repaired.meetingTopic === 'string') {
+      const topic = sanitizeFilename(repaired.meetingTopic);
+      if (!isGenericTopicName(topic)) retargetGenericTopic(data, topic);
+    }
   }
 
   applyTopicHint(data, topicHint);
@@ -740,7 +749,6 @@ async function generateScenarioFromTranscript(config, options) {
 
   const meetingDate = startedAt ? formatDateParts(startedAt).datePrefix : '';
   const renderMeta = {
-    generatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
     durationLabel: durationMs ? `${Math.round(durationMs / 60000)} 分钟` : '',
     meetingDate,
   };

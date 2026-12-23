@@ -182,8 +182,7 @@ function stripLeadingNumber(text) {
 /** 会议纪要单独落成 markdown，不进场景梳理 HTML。条目用「1、」便于粘贴。 */
 function buildMinutesMarkdown(data, meta) {
   const topic = data.meetingTopic || '会议';
-  const points = data.meetingMinutes?.points || [];
-  const todos = data.meetingMinutes?.todos || [];
+  const { points, todos } = data.meetingMinutes || {};
 
   const lines = [`# ${topic} · 会议纪要`, ''];
   const metaBits = [meta.meetingDate, meta.durationLabel ? `时长 ${meta.durationLabel}` : ''].filter(Boolean);
@@ -191,17 +190,17 @@ function buildMinutesMarkdown(data, meta) {
   if (data.hero) lines.push(data.hero, '');
 
   lines.push('## 结论', '');
-  if (points.length) {
-    points.forEach((p, i) => lines.push(`${i + 1}、${stripLeadingNumber(p)}`));
+  if (points?.length) {
+    lines.push(points.map((p, i) => `${i + 1}、${stripLeadingNumber(p)}`).join('\n\n'));
   } else {
-    lines.push('这场会没有整理出明确结论。');
+    lines.push(points ? '转写中未见明确结论。' : '结论未能生成，请核对逐字稿。');
   }
 
   lines.push('', '## 待办', '');
-  if (todos.length) {
-    todos.forEach((t, i) => lines.push(`${i + 1}、${stripLeadingNumber(formatTodoPoint(t))}`));
+  if (todos?.length) {
+    lines.push(todos.map((t, i) => `${i + 1}、${stripLeadingNumber(formatTodoPoint(t))}`).join('\n\n'));
   } else {
-    lines.push('这次会没有明确的待办。');
+    lines.push(todos ? '转写中未见明确待办。' : '待办未能生成，请核对逐字稿。');
   }
   lines.push('');
   return lines.join('\n');
@@ -270,7 +269,7 @@ function buildScenarioHtml(data, meta) {
 </head>
 <body>
   <div class="page">
-    <p class="meta-line">由会议记录工具自动生成 · ${escapeHtml(meta.generatedAt || '')}${meta.durationLabel ? ` · 转写 ${escapeHtml(meta.durationLabel)}` : ''}${escapeHtml(readLabel)}</p>
+    <p class="meta-line">${escapeHtml([meta.meetingDate, meta.durationLabel && `录音约 ${meta.durationLabel}`].filter(Boolean).join(' · '))}${escapeHtml(readLabel)}</p>
 
     ${draftBanner}
     <h1>${escapeHtml(meetingTopic)} · 场景梳理</h1>

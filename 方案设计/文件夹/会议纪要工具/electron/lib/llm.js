@@ -145,7 +145,9 @@ async function chatCompletion(config, messages, options = {}) {
       throw new Error(msg);
     }
 
-    const content = payload?.choices?.[0]?.message?.content;
+    const choice = payload?.choices?.[0];
+    if (choice?.finish_reason === 'length') throw new Error('模型输出达到长度上限，结果不完整');
+    const content = choice?.message?.content;
     if (!content) throw new Error('模型未返回内容');
     return content;
   } catch (err) {
